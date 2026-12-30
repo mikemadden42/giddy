@@ -1,0 +1,21 @@
+namespace giddy
+
+test "longest prefix wins" {
+    let o = Oui.parse("0050C2\tIEEE Registration Authority\n0050C2000\tT.L.S. Corp.\nE0897E\tApple, Inc.\nbad line\n")
+    assert o.lookup(Mac { bits: 0xe0897e00000a }) == .Some("Apple, Inc.")
+    assert o.lookup(Mac { bits: 0x0050c2000fff }) == .Some("T.L.S. Corp.")
+    assert o.lookup(Mac { bits: 0x0050c2100fff }) == .Some("IEEE Registration Authority")
+    assert o.lookup(Mac { bits: 0x020000000001 }).is_none()
+}
+
+test "real registry" {
+    provide { std.sys.Host } {
+        let gz = std.sys.Fs.read("../data/oui.tsv.gz")?
+        let raw = std.compress.gzip.decompress(gz, 64 * 1024 * 1024)?
+        let o = Oui.parse(std.text.from_utf8(raw)?)
+        assert o.lookup(Mac { bits: 0xe0897e00000a }) == .Some("Apple, Inc.")
+        assert o.lookup(Mac { bits: 0x0050c2000fff }) == .Some("T.L.S. Corp.")
+        assert o.lookup(Mac { bits: 0x94ddf8000006 }) == .Some("Brother Industries, LTD.")
+    }
+}
+

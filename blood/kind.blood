@@ -1,0 +1,213 @@
+namespace giddy
+
+// Best-guess device type from what discovery already collected: no extra
+// network traffic. Rules run from most to least specific; the first
+// confident match wins.
+
+@derive(Copy, Eq, Ord)
+pub enum Kind {
+    Router,
+    Network,
+    Computer,
+    Phone,
+    Tablet,
+    /// An iOS device we can't tell apart (phone or tablet).
+    Mobile,
+    Watch,
+    Tv,
+    Speaker,
+    Console,
+    Printer,
+    Camera,
+    Storage,
+    SmartHome,
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Router => "router",
+        .Network => "network",
+        .Computer => "computer",
+        .Phone => "phone",
+        .Tablet => "tablet",
+        .Mobile => "mobile",
+        .Watch => "watch",
+        .Tv => "tv",
+        .Speaker => "speaker",
+        .Console => "console",
+        .Printer => "printer",
+        .Camera => "camera",
+        .Storage => "storage",
+        .SmartHome => "smart home",
+    }
+}
+
+/// The label of a device's type, or "" when unknown.
+pub fn kind_label(d: Device) -> str {
+    if classify(d) is .Some(k) { k.label() } else { "" }
+}
+
+pub fn classify(d: Device) -> Option<Kind> {
+    if d.is_self { return .Some(.Computer) }
+    if d.is_gateway { return .Some(.Router) }
+    if from_apple_model(d) is .Some(k) { return .Some(k) }
+    if from_services(d) is .Some(k) { return .Some(k) }
+    if from_upnp(d) is .Some(k) { return .Some(k) }
+    if from_names(d) is .Some(k) { return .Some(k) }
+    if from_ports(d) is .Some(k) { return .Some(k) }
+    from_vendor(d)
+}
+
+/// Apple publishes hardware identifiers like `iPhone14,2` or `AppleTV11,1`
+/// in mDNS TXT records.
+priv fn from_apple_model(d: Device) -> Option<Kind> {
+    let .Some(m) = d.mdns_model else { return .None }
+    if m.starts_with("iPhone") { return .Some(.Phone) }
+    if m.starts_with("iPad") { return .Some(.Tablet) }
+    if m.starts_with("iPod") { return .Some(.Mobile) }
+    if m.starts_with("Watch") { return .Some(.Watch) }
+    if m.starts_with("AppleTV") { return .Some(.Tv) }
+    // HomePod
+    if m.starts_with("AudioAccessory") { return .Some(.Speaker) }
+    // Mac, MacBook*, Macmini, MacPro
+    if m.starts_with("Mac") || m.starts_with("iMac") { return .Some(.Computer) }
+    if m.starts_with("AirPort") { return .Some(.Network) }
+    .None
+}
+
+priv fn any_contains(hay: str, needles: Vec<str>) -> bool {
+    for n in needles { if hay.contains(n) { return true } }
+    false
+}
+
+priv fn has_any_service(d: Device, names: Vec<str>) -> bool {
+    for n in names { if d.services.contains(n) { return true } }
+    false
+}
+
+priv fn from_services(d: Device) -> Option<Kind> {
+    let vendor = std.text.lower(d.manufacturer() ?? "")
+    if has_any_service(d, ["_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"]) { return .Some(.Printer) }
+    if d.services.contains("_googlecast._tcp") {
+        // Google Home/Nest speakers cast too; their TXT model says so.
+        let model = std.text.lower(d.model() ?? "")
+        let speaker = any_contains(model, ["home", "nest audio", "nest mini", "speaker"])
+        return if speaker && !model.contains("hub") { .Some(.Speaker) } else { .Some(.Tv) }
+    }
+    if d.services.contains("_sonos._tcp") { return .Some(.Speaker) }
+    // Fire TV
+    if d.services.contains("_amzn-wplay._tcp") { return .Some(.Tv) }
+    // Echo
+    if d.services.contains("_spotify-connect._tcp") && vendor.contains("amazon") { return .Some(.Speaker) }
+    if d.services.contains("_home-assistant._tcp") { return .Some(.Computer) }
+    if has_any_service(d, ["_hap._tcp", "_hap._udp", "_homekit._tcp", "_matter._tcp", "_esphomelib._tcp", "_hue._tcp"]) { return .Some(.SmartHome) }
+    if d.services.contains("_adisk._tcp") || (has_any_service(d, ["_smb._tcp", "_afpovertcp._tcp"]) && is_nas_vendor(vendor)) { return .Some(.Storage) }
+    if has_any_service(d, ["_workstation._tcp", "_ssh._tcp", "_rfb._tcp"]) { return .Some(.Computer) }
+    .None
+}
+
+priv fn from_upnp(d: Device) -> Option<Kind> {
+    let all = ""
+    for t in d.ssdp_types.items_view() {
+        all.push(std.text.lower(t))
+        all.push("\n")
+    }
+    if any_contains(all, ["internetgatewaydevice", "wanconnectiondevice"]) { return .Some(.Router) }
+    if any_contains(all, ["roku:ecp", "dial-multiscreen"]) { return .Some(.Tv) }
+    // Sonos
+    if all.contains("zoneplayer") { return .Some(.Speaker) }
+    if all.contains("printer") { return .Some(.Printer) }
+    if any_contains(all, ["digitalsecuritycamera", "networkvideotransmitter"]) { return .Some(.Camera) }
+    if all.contains("mediarenderer") { return .Some(.Tv) }
+    if all.contains("mediaserver") { return .Some(.Storage) }
+    .None
+}
+
+priv fn push_lower(mut text: str, s: Option<str>) {
+    if s is .Some(v) {
+        text.push(" ")
+        text.push(std.text.lower(v))
+    }
+}
+
+priv fn words_of(text: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let cur = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) {
+            cur.push_char(c)
+        } else if !cur.is_empty() {
+            let _ = words.insert(std.mem.take(mut cur))
+        }
+    }
+    if !cur.is_empty() { let _ = words.insert(cur) }
+    words
+}
+
+priv fn name_hit(text: str, words: Set<str>, kws: Vec<str>) -> bool {
+    for k in kws {
+        if (k.len() <= 4 && words.contains(k)) || (k.len() > 4 && text.contains(k)) { return true }
+    }
+    false
+}
+
+/// Keywords in anything the device calls itself.
+priv fn from_names(d: Device) -> Option<Kind> {
+    let text = ""
+    push_lower(mut text, d.display_name())
+    push_lower(mut text, d.mdns_host.clone())
+    push_lower(mut text, d.netbios_name.clone())
+    push_lower(mut text, d.rdns.clone())
+    push_lower(mut text, d.web_label())
+    push_lower(mut text, d.model())
+    if d.ssdp is .Some(s) { push_lower(mut text, s.friendly_name) }
+    let words = words_of(text)
+    // Short keywords must be whole words; longer ones may be part of one
+    // (e.g. "iphone" in "guest-iphone").
+    if name_hit(text, words, ["iphone", "android", "galaxy", "pixel"]) { return .Some(.Phone) }
+    if name_hit(text, words, ["ipad", "tablet", "kindle"]) { return .Some(.Tablet) }
+    if name_hit(text, words, ["watch"]) { return .Some(.Watch) }
+    if name_hit(text, words, ["orbi", "satellite", "extender", "access point", "eero", "mesh", "repeater"]) { return .Some(.Network) }
+    if name_hit(text, words, ["router", "gateway"]) { return .Some(.Router) }
+    if name_hit(text, words, ["macbook", "imac", "mac mini", "macmini", "laptop", "desktop", "thinkpad", "pc"]) { return .Some(.Computer) }
+    if name_hit(text, words, ["printer", "laserjet", "officejet", "deskjet", "pixma"]) { return .Some(.Printer) }
+    if name_hit(text, words, ["apple tv", "appletv", "roku", "chromecast", "fire tv", "firetv", "shield", "tv"]) { return .Some(.Tv) }
+    if name_hit(text, words, ["homepod", "echo", "sonos", "speaker", "soundbar"]) { return .Some(.Speaker) }
+    if name_hit(text, words, ["xbox", "playstation", "ps4", "ps5", "nintendo"]) { return .Some(.Console) }
+    if name_hit(text, words, ["camera", "doorbell", "cam", "ipcam", "uvc"]) { return .Some(.Camera) }
+    if name_hit(text, words, ["diskstation", "synology", "qnap", "nas"]) { return .Some(.Storage) }
+    if name_hit(text, words, ["thermostat", "plug", "bulb", "hue", "lamp"]) { return .Some(.SmartHome) }
+    .None
+}
+
+priv fn from_ports(d: Device) -> Option<Kind> {
+    // iOS lockdownd (iTunes Wi-Fi sync)
+    if d.open_ports.contains(62078) { return .Some(.Mobile) }
+    if d.ssh_banner is .Some(ssh) {
+        if any_contains(std.text.lower(ssh), ["ubuntu", "debian", "raspbian", "fedora", "freebsd"]) { return .Some(.Computer) }
+    }
+    // Windows, Samba or macOS file sharing
+    if d.sources & SRC_NETBIOS != 0 || d.open_ports.contains(445) { return .Some(.Computer) }
+    .None
+}
+
+/// Manufacturers that make essentially one kind of device. Brands with
+/// broad lineups (Apple, Amazon, Google, Samsung…) are left out.
+priv fn from_vendor(d: Device) -> Option<Kind> {
+    let .Some(m) = d.manufacturer() else { return .None }
+    let v = std.text.lower(m)
+    if is_nas_vendor(v) { return .Some(.Storage) }
+    if any_contains(v, ["nintendo", "sony interactive"]) { return .Some(.Console) }
+    if any_contains(v, ["brother", "canon", "seiko epson", "lexmark", "kyocera", "xerox", "ricoh"]) { return .Some(.Printer) }
+    if any_contains(v, ["sonos", "bose"]) { return .Some(.Speaker) }
+    if v.contains("roku") { return .Some(.Tv) }
+    if any_contains(v, ["ring llc", "arlo", "wyze", "hikvision", "dahua", "axis communications", "reolink"]) { return .Some(.Camera) }
+    if any_contains(v, ["espressif", "tuya", "shelly", "signify", "philips lighting", "ecobee", "nest labs"]) { return .Some(.SmartHome) }
+    if any_contains(v, ["raspberry pi", "dell", "lenovo", "micro-star", "asustek", "giga-byte", "intel corporate"]) { return .Some(.Computer) }
+    if any_contains(v, ["netgear", "ubiquiti", "eero", "aruba", "cisco", "juniper", "mikrotik"]) { return .Some(.Network) }
+    .None
+}
+
+priv fn is_nas_vendor(vendor: str) -> bool {
+    any_contains(vendor, ["synology", "qnap", "western digital", "asustor", "drobo"])
+}

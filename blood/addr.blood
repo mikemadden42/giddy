@@ -1,0 +1,108 @@
+namespace giddy
+
+/// A 48-bit hardware address, held in the low bits of a `u64`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Mac {
+    pub bits: u64
+}
+
+/// Builds a MAC from its six bytes in order.
+pub fn Mac.from_bytes(b: [u8]) -> Mac {
+    let bits: u64 = 0
+    for i in 0..6u64 { bits = (bits << 8) | b[i].to_u64() }
+    Mac { bits }
+}
+
+/// Byte `i` (0 is the first on the wire).
+pub fn Mac.byte(m: Mac, i: u64) -> u8 {
+    ((m.bits >> ((5 - i) * 8)) & 0xff).to_u8()
+}
+
+/// Locally administered addresses (randomized "private" Wi-Fi addresses on
+/// phones) have no registered manufacturer.
+pub fn Mac.is_local(m: Mac) -> bool { m.byte(0) & 0x02 != 0 }
+
+pub fn Mac.is_zero(m: Mac) -> bool { m.bits == 0 }
+
+pub fn Mac.is_broadcast_or_multicast(m: Mac) -> bool { m.byte(0) & 0x01 != 0 }
+
+/// Neither all zeros nor a group address: something a real NIC answers with.
+pub fn Mac.usable(m: Mac) -> bool { !m.is_zero() && !m.is_broadcast_or_multicast() }
+
+/// `aa:bb:cc:dd:ee:ff`.
+pub fn Mac.text(m: Mac) -> str {
+    let s = ""
+    for i in 0..6u64 {
+        if i > 0 { s.push(":") }
+        s.push_hex_u64(m.byte(i).to_u64(), 2)
+    }
+    s
+}
+
+priv fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    let l = std.text.ascii_lower(c)
+    if l >= 'a' && l <= 'f' { return .Some((l - 'a').to_u64() + 10) }
+    .None
+}
+
+/// Accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-…`, and the zero-stripped form some
+/// `arp` implementations print (`0:1b:…`).
+pub fn Mac.parse(s: str) -> Option<Mac> {
+    let bits: u64 = 0
+    let parts: u64 = 0
+    let part: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' || c == '-' {
+            if digits == 0 || parts == 5 { return .None }
+            bits = (bits << 8) | part
+            parts += 1
+            part = 0
+            digits = 0
+        } else {
+            let .Some(v) = hex_value(c) else { return .None }
+            if digits == 2 { return .None }
+            part = part * 16 + v
+            digits += 1
+        }
+    }
+    if digits == 0 || parts != 5 { return .None }
+    .Some(Mac { bits: (bits << 8) | part })
+}
+
+// IPv4 addresses are plain host-order `u32`s here: they sort, hash and
+// compare as numbers.
+
+pub fn ip_from_octets(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+pub fn ip_octet(ip: u32, i: u64) -> u8 { ((ip >> ((3 - i) * 8).to_u32()) & 0xff).to_u8() }
+
+pub fn ip_text(ip: u32) -> str {
+    "${ip_octet(ip, 0)}.${ip_octet(ip, 1)}.${ip_octet(ip, 2)}.${ip_octet(ip, 3)}"
+}
+
+pub fn ip_parse(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u32 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        for i in 0..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return .None } }
+        let v = std.num.parse_u64(p) ?? 256
+        if v > 255 { return .None }
+        ip = (ip << 8) | v.to_u32()
+    }
+    .Some(ip)
+}
+
+pub fn ip_to_std(ip: u32) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(ip) }
+
+pub fn ip_is_link_local(ip: u32) -> bool { ip >> 16 == 0xa9fe }
+
+pub fn mask_for(prefix: u8) -> u32 {
+    if prefix == 0 { 0 } else { std.u32.MAX << (32 - prefix.to_u32()) }
+}

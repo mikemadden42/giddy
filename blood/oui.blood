@@ -1,0 +1,90 @@
+namespace giddy
+
+// Manufacturer lookup by MAC address prefix (IEEE OUI / MA-M / MA-S).
+//
+// The table is generated from Wireshark's `manuf` database by
+// `scripts/update-oui.sh` as gzipped `hexprefix<TAB>name` lines. Blood can't
+// embed files in a binary, so it's read at startup from the first of:
+// `$GIDDY_OUI`, `oui.tsv.gz` beside the executable, `../share/giddy/` from
+// the executable, `~/.local/share/giddy/`, and the repository's `data/`.
+
+/// Prefix (as an integer of `bits` length) -> manufacturer, one map per
+/// prefix length, longest prefix first.
+pub struct Oui {
+    pub levels: Vec<OuiLevel>
+}
+
+pub struct OuiLevel {
+    pub bits: u64
+    pub names: Map<u64, str>
+}
+
+pub fn Oui.empty() -> Oui { Oui { levels: [] } }
+
+pub fn Oui.parse(text: str) -> Oui {
+    let levels: Vec<OuiLevel> = []
+    for line in text.lines_views() {
+        let tab = line.find("\t") ?? 0
+        if tab == 0 || tab > 12 { continue }
+        let hex: view str = line[0..tab]
+        let prefix: u64 = 0
+        let ok = true
+        for i in 0..hex.len() {
+            let b = std.text.ascii_lower(hex.byte(i))
+            let v: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else {
+                ok = false
+                0
+            }
+            prefix = (prefix << 4) | v
+        }
+        if !ok { continue }
+        let bits = hex.len() * 4
+        let name: str = line[(tab + 1)..line.len()]
+        let at = levels.len()
+        for i in 0..levels.len() { if levels[i].bits == bits { at = i } }
+        if at == levels.len() { levels.push(OuiLevel { bits, names: Map.new() }) }
+        levels[at].names.insert(prefix, name.clone())
+    }
+    levels.sort_by { a, b => b.bits.cmp(a.bits) }
+    Oui { levels }
+}
+
+/// The registered manufacturer for a MAC address, preferring the most
+/// specific (longest) assignment.
+pub fn Oui.lookup(o: Oui, mac: Mac) -> Option<str> {
+    for level in o.levels {
+        if level.bits > 48 { continue }
+        if level.names.get_view(mac.bits >> (48 - level.bits)) is .Some(n) { return .Some(n.to_owned()) }
+    }
+    .None
+}
+
+/// Candidate locations of `oui.tsv.gz`, most specific first.
+pub fn oui_paths() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    if std.sys.Env.var_non_empty("GIDDY_OUI") is .Some(p) { out.push(p) }
+    if (try std.sys.Process.self_path()) is .Ok(exe) {
+        if (try std.path.parent(exe)) is .Ok(dir) {
+            out.push(std.path.join(dir, "oui.tsv.gz"))
+            out.push(std.path.join(dir, "../share/giddy/oui.tsv.gz"))
+            out.push(std.path.join(dir, "../data/oui.tsv.gz"))
+            out.push(std.path.join(dir, "../../data/oui.tsv.gz"))
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) { out.push(std.path.join(h, ".local/share/giddy/oui.tsv.gz")) }
+    out.push("data/oui.tsv.gz")
+    out.push("../data/oui.tsv.gz")
+    out
+}
+
+/// Load the registry; an empty one if no copy is found (names then fall
+/// back to what devices say about themselves).
+pub fn Oui.load() -> Oui needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    for p in oui_paths() {
+        let gz = std.sys.Fs.read(p) catch { _ => continue }
+        let raw = std.compress.gzip.decompress(gz, 64 * 1024 * 1024) catch { _ => continue }
+        let text = std.text.from_utf8(raw) catch { _ => continue }
+        return Oui.parse(text)
+    }
+    Oui.empty()
+}

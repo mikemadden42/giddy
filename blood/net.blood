@@ -1,0 +1,295 @@
+namespace giddy
+
+// Sockets and system calls the scanners share: UDP sockets on an
+// interface, receive windows, source-bound TCP connects with timeouts, the
+// kernel neighbor table and reverse DNS.
+
+/// C calls std doesn't wrap. All are thread-safe.
+pub shareable extern service SysFfi {
+    fn if_nametoindex(name: std.ffi.CStr) -> u32 = "if_nametoindex"
+    fn sysctl_size(@ptr mib: [i32], namelen: u32, old: Option<std.ffi.MutPtr<u8>>, mut oldlen: std.ffi.CSize, newp: Option<std.ffi.MutPtr<u8>>, newlen: std.ffi.CSize) -> i32 fails { std.os.Errno } = "sysctl"
+    fn sysctl_buf(@ptr mib: [i32], namelen: u32, @ptr mut old: [u8], mut oldlen: std.ffi.CSize, newp: Option<std.ffi.MutPtr<u8>>, newlen: std.ffi.CSize) -> i32 fails { std.os.Errno } = "sysctl"
+    fn getnameinfo(@ptr sa: [u8], salen: u32, @ptr mut host: [u8], hostlen: u32, serv: Option<std.ffi.MutPtr<u8>>, servlen: u32, flags: i32) -> i32 = "getnameinfo"
+    fn gethostname(@ptr mut name: [u8], len: std.ffi.CSize) -> i32 = "gethostname"
+}
+
+/// Milliseconds on the monotonic clock.
+/// (The same clock the terminal loop stamps frames with.)
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+priv fn ip_multicast_if() -> i32 { if std.os.target() is .MacOs { 9 } else { 32 } }
+priv fn ip_multicast_ttl() -> i32 { if std.os.target() is .MacOs { 10 } else { 33 } }
+priv fn ip_multicast_loop() -> i32 { if std.os.target() is .MacOs { 11 } else { 34 } }
+
+/// `in_addr` as an `int` whose in-memory bytes are in network order.
+priv fn in_addr_int(ip: u32) -> i32 {
+    let v: u32 = ip_octet(ip, 0).to_u32() | (ip_octet(ip, 1).to_u32() << 8) | (ip_octet(ip, 2).to_u32() << 16) | (ip_octet(ip, 3).to_u32() << 24)
+    wrap_i32(v)
+}
+
+priv fn wrap_i32(x: u32) -> i32 {
+    if x > 0x7fffffff { (x.to_i64() - 0x100000000).to_i32() } else { x.to_i32() }
+}
+
+pub fn sockaddr(ip: u32, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(ip_to_std(ip), port) }
+
+priv fn udp_open() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+}
+
+/// Runs `setup` on a fresh socket, closing it if that fails.
+priv fn udp_bound(ip: u32, port: u16, broadcast: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = udp_open()?
+    let err: i32 = try {
+        if broadcast { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_BROADCAST, 1)? }
+        std.os.bind(fd, sockaddr(ip, port))?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err != 0 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: err }
+    }
+    fd
+}
+
+/// A UDP socket on the interface's address, ephemeral port.
+pub fn bound_socket(ip: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { udp_bound(ip, 0, false)? }
+
+/// Like `bound_socket`, allowed to send to broadcast addresses.
+pub fn broadcast_socket(ip: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { udp_bound(ip, 0, true)? }
+
+/// An ephemeral-port UDP socket on `iface` whose multicast goes out that
+/// interface. Replies to our queries come straight back to it.
+pub fn query_socket(ip: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = udp_open()?
+    let err: i32 = try {
+        std.os.set_option(fd, 0, ip_multicast_if(), in_addr_int(ip))?
+        // Best effort: the default TTL of 1 still reaches the link.
+        let _ = try std.os.set_option(fd, 0, ip_multicast_ttl(), 4)
+        std.os.bind(fd, sockaddr(ip, 0))?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err != 0 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: err }
+    }
+    fd
+}
+
+/// Best-effort shared listener on a well-known multicast group/port, so we
+/// also hear unsolicited announcements. Coexists with system daemons (avahi,
+/// mDNSResponder) via `SO_REUSEADDR`/`SO_REUSEPORT`.
+pub fn group_socket(ip: u32, group: u32, port: u16) -> std.os.Fd needs { std.os.Libc, std.sys.Net } fails { std.os.Errno } {
+    let fd = udp_open()?
+    let err: i32 = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+        std.os.bind(fd, sockaddr(0, port))?
+        std.sys.Net.join_multicast_v4(fd, ip_to_std(group), ip_to_std(ip)) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+        let _ = try std.os.set_option(fd, 0, ip_multicast_loop(), 0)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err != 0 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: err }
+    }
+    fd
+}
+
+pub struct Datagram {
+    pub src: u32
+    pub data: Vec<u8>
+}
+
+/// Send, ignoring failures (it's UDP; lost datagrams are expected).
+pub fn send_quiet(fd: std.os.Fd, ip: u32, port: u16, bytes: [u8]) needs { std.os.Libc } {
+    let _ = try std.os.send_to(fd, sockaddr(ip, port), bytes)
+}
+
+/// Collect the datagrams that arrive within `window_ms`, waking at least
+/// every 200 ms to see whether the scan has been stopped.
+pub fn recv_window(fd: std.os.Fd, window_ms: u64) -> Vec<Datagram> needs { std.os.Libc, std.sys.Clock } {
+    let out: Vec<Datagram> = []
+    let deadline = now_ms() + window_ms
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let buf = std.bytes.Bytes.with_capacity(9000)
+    loop {
+        let now = now_ms()
+        if now >= deadline || stopped() { break }
+        let wait = if deadline - now > 200 { 200 } else { deadline - now }
+        if std.os.term_poll(raw, std.os.POLLIN, wait.to_i32()) <= 0 { continue }
+        buf.clear()
+        // Transient errors (e.g. queued ICMP unreachables) shouldn't end the window.
+        let info = std.os.recv_from_into(fd, mut buf, 9000) catch { _ => continue }
+        if info.addr is .V4 { ip, .. } {
+            out.push(Datagram { src: ip.bits(), data: buf.view_of()[0..info.len].to_vec() })
+        }
+    }
+    out
+}
+
+/// True once the scan this worker belongs to has been cancelled (another
+/// interface, a rescan, or quitting).
+pub fn stopped() -> bool { std.tasks.scope_cancelled() }
+
+// --- TCP ------------------------------------------------------------------
+
+priv fn connect_steps(fd: std.os.Fd, src: u32, dst: u32, port: u16, timeout_ms: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.bind(fd, sockaddr(src, 0))?
+    std.os.set_nonblocking(fd)?
+    let started = try std.os.connect_fd(fd, sockaddr(dst, port))
+    if started is .Err(e) {
+        if e.code != std.os.EINPROGRESS && e.code != std.os.EINTR { fail e }
+    }
+    let ready = std.os.term_poll(std.os.Fd.borrow(fd).raw_fd(), std.os.POLLOUT, timeout_ms.to_i32())
+    if ready <= 0 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+    std.os.tcp_connect_finish(fd)?
+}
+
+/// Open a TCP connection from the scanned interface's address, so probes
+/// don't leave through another interface when routes overlap. The socket is
+/// left non-blocking.
+pub fn connect_from(src: u32, dst: u32, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_STREAM)?)
+    let err: i32 = try {
+        connect_steps(fd, src, dst, port, timeout_ms)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err != 0 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: err }
+    }
+    fd
+}
+
+/// Read from a non-blocking stream until EOF, `max` bytes or `deadline_ms`.
+pub fn read_until(fd: std.os.Fd, max: u64, deadline_ms: u64, stop_at_newline: bool) -> Vec<u8> needs { std.os.Libc, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let now = now_ms()
+        if now >= deadline_ms || out.len() >= max { break }
+        let wait = deadline_ms - now
+        if std.os.term_poll(raw, std.os.POLLIN, wait.to_i32()) <= 0 { break }
+        let n = std.os.recv(fd, mut chunk.items.slice_mut(0, 4096)) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { continue } else { break },
+        }
+        if n == 0 { break }
+        let take = if out.len() + n > max { max - out.len() } else { n }
+        for i in 0..take { out.push(chunk[i]) }
+        if stop_at_newline {
+            let nl = false
+            for i in 0..take { if chunk[i] == '\n' { nl = true } }
+            if nl { break }
+        }
+    }
+    out
+}
+
+/// Write all of `bytes`, waiting for room until `deadline_ms`.
+pub fn write_all(fd: std.os.Fd, bytes: [u8], deadline_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let now = now_ms()
+        if now >= deadline_ms { return false }
+        if std.os.term_poll(raw, std.os.POLLOUT, (deadline_ms - now).to_i32()) <= 0 { return false }
+        let n = std.os.send(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { continue } else { return false },
+        }
+        at += n
+    }
+    true
+}
+
+// --- Neighbor table -------------------------------------------------------
+
+/// The kernel's neighbor entries for interface `dev`; `None` when the table
+/// can't be read at all.
+pub fn read_neighbors(dev: str) -> Option<Vec<Neighbor>> needs { std.os.Libc, std.sys.Process, std.sys.Fs, SysFfi } {
+    if std.os.target() is .Linux {
+        // `ip neigh` exposes reachability state; /proc/net/arp is the fallback.
+        let cmd = std.sys.command("ip")
+        for a in ["-4", "neigh", "show", "dev", dev.clone()] { std.sys.arg(mut cmd, a) }
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if out.status is .Code(0) { return .Some(parse_ip_neigh(out.stdout)) }
+        }
+        let text = std.sys.Fs.read_text("/proc/net/arp") catch { _ => return .None }
+        return .Some(parse_proc_arp(text, dev))
+    }
+    // macOS hides the table from an `arp` we spawn, so ask the kernel directly.
+    sysctl_arp(dev)
+}
+
+/// What `arp -an` does: fetch the `RTF_LLINFO` routes via `sysctl(NET_RT_FLAGS)`.
+priv fn sysctl_arp(dev: str) -> Option<Vec<Neighbor>> needs { SysFfi } {
+    let index = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(dev) catch { _ => return .None }
+        SysFfi.if_nametoindex(name)
+    }
+    if index == 0 || index > 65535 { return .None }
+    // CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO
+    let mib: [i32; 6] = [4, 17, 0, 2, 2, 0x400]
+    let size = std.ffi.CSize.from_u64(0)
+    let _ = SysFfi.sysctl_size(mib, 6, .None, mut size, .None, std.ffi.CSize.from_u64(0)) catch { _ => return .None }
+    // Headroom in case the table grows between the two calls.
+    let cap = size.to_u64() * 2 + 1024
+    let buf: Vec<u8> = Vec.filled(cap, 0)
+    let got = std.ffi.CSize.from_u64(cap)
+    let _ = SysFfi.sysctl_buf(mib, 6, mut buf.items.slice_mut(0, cap), mut got, .None, std.ffi.CSize.from_u64(0)) catch { _ => return .None }
+    let n = got.to_u64()
+    .Some(parse_rt_msgs(buf.view_of()[0..(if n > cap { cap } else { n })], index.to_u16()))
+}
+
+// --- Names ----------------------------------------------------------------
+
+/// Reverse DNS via the system resolver (often the router knows DHCP names).
+pub fn reverse_lookup(ip: u32) -> Option<str> needs { SysFfi } {
+    let sa: Vec<u8> = Vec.filled(16, 0)
+    if std.os.target() is .MacOs {
+        sa[0] = 16
+        sa[1] = 2
+    } else {
+        sa[0] = 2
+    }
+    for i in 0..4u64 { sa[4 + i] = ip_octet(ip, i) }
+    let host: Vec<u8> = Vec.filled(1025, 0)
+    // NI_NAMEREQD: fail rather than print the address.
+    let flags: i32 = if std.os.target() is .MacOs { 4 } else { 8 }
+    let rc = SysFfi.getnameinfo(sa, 16, mut host.items.slice_mut(0, 1025), 1025, .None, 0, flags)
+    if rc != 0 { return .None }
+    c_string(host)
+}
+
+/// This machine's host name.
+pub fn host_name() -> Option<str> needs { SysFfi } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    if SysFfi.gethostname(mut buf.items.slice_mut(0, 256), std.ffi.CSize.from_u64(256)) != 0 { return .None }
+    c_string(buf)
+}
+
+priv fn c_string(buf: Vec<u8>) -> Option<str> {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    if n == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+/// Clean up a resolver answer; `None` for synthesized names like
+/// systemd-resolved's `_gateway` or an address echoed back.
+pub fn clean_rdns(raw: str) -> Option<str> {
+    let name = sanitize(raw.trim_matches("."))
+    if name.is_empty() || name.starts_with("_") || ip_parse(name).is_some() { return .None }
+    .Some(name)
+}

@@ -1,0 +1,198 @@
+namespace giddy
+
+// giddy — see who's on your network, without root.
+
+pub struct Args {
+    pub interface: Option<str>
+    pub interval: u64
+    pub no_sweep: bool
+    pub rate: u64
+    pub sweep: Option<Cidr>
+    pub list_interfaces: bool
+    pub once: bool
+    pub format: Option<Format>
+    pub help: bool
+    pub version: bool
+}
+
+pub struct ArgError { pub message: str }
+
+pub const USAGE: str = """
+Discover devices on your local network without elevated privileges
+
+Usage: giddy [OPTIONS]
+
+Options:
+  -i, --interface <INTERFACE>  Network interface to scan (defaults to the one with the default route)
+      --interval <INTERVAL>    Seconds between discovery rounds [default: 30]
+      --no-sweep               Skip the subnet sweep; rely on mDNS, SSDP and the existing ARP cache
+      --rate <RATE>            Maximum packets per second the sweep sends (each UDP datagram or TCP
+                               connection attempt counts as one) [default: 500]
+      --sweep <CIDR>           Sweep this range (e.g. 172.16.0.0/16) instead of the /22 around your
+                               address; must be on the interface's subnet, at most a /16
+      --list-interfaces        List usable interfaces and exit
+      --once                   Run one discovery round, print the results and exit
+      --format <FORMAT>        Output format for a single round (implies --once) [possible values:
+                               table, json, csv]
+  -h, --help                   Print help
+  -V, --version                Print version
+"""
+
+priv fn value_of(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgError } {
+    // `--flag=value` or `--flag value`
+    let a = args[i].clone()
+    if (try a.split_once("=")) is .Ok(p) { return p.after }
+    i += 1
+    if i >= args.len() { fail ArgError { message: "a value is required for '$flag' but none was supplied" } }
+    args[i].clone()
+}
+
+priv fn flag_name(a: str) -> str {
+    if (try a.split_once("=")) is .Ok(p) { p.before } else { a.clone() }
+}
+
+pub fn parse_args(args: Vec<str>) -> Args fails { ArgError } {
+    let out = Args { interface: .None, interval: 30, no_sweep: false, rate: 500, sweep: .None, list_interfaces: false, once: false, format: .None, help: false, version: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = flag_name(args[i])
+        match name {
+            "-i" | "--interface" => out.interface = .Some(value_of(args, mut i, "--interface <INTERFACE>")?),
+            "--interval" => {
+                let v = value_of(args, mut i, "--interval <INTERVAL>")?
+                let n = std.num.parse_u64(v) catch { _ => fail ArgError { message: "invalid value '$v' for '--interval <INTERVAL>': invalid digit found in string" } }
+                if n < 5 { fail ArgError { message: "invalid value '$v' for '--interval <INTERVAL>': $n is not in 5..18446744073709551615" } }
+                out.interval = n
+            }
+            "--no-sweep" => out.no_sweep = true,
+            "--rate" => {
+                let v = value_of(args, mut i, "--rate <RATE>")?
+                let n = std.num.parse_u64(v) catch { _ => fail ArgError { message: "invalid value '$v' for '--rate <RATE>': invalid digit found in string" } }
+                if n < 1 || n > 100000 { fail ArgError { message: "invalid value '$v' for '--rate <RATE>': $n is not in 1..=100000" } }
+                out.rate = n
+            }
+            "--sweep" => {
+                let v = value_of(args, mut i, "--sweep <CIDR>")?
+                let c = Cidr.parse(v) catch { CidrError { message } => fail ArgError { message: "invalid value '$v' for '--sweep <CIDR>': $message" } }
+                out.sweep = .Some(c)
+            }
+            "--list-interfaces" => out.list_interfaces = true,
+            "--once" => out.once = true,
+            "--format" => {
+                let v = value_of(args, mut i, "--format <FORMAT>")?
+                let .Some(f) = Format.parse(v) else { fail ArgError { message: "invalid value '$v' for '--format <FORMAT>'\n  [possible values: table, json, csv]" } }
+                out.format = .Some(f)
+            }
+            "-h" | "--help" => out.help = true,
+            "-V" | "--version" => out.version = true,
+            _ => fail ArgError { message: "unexpected argument '${args[i]}' found" },
+        }
+        i += 1
+    }
+    if out.no_sweep && out.sweep.is_some() {
+        fail ArgError { message: "the argument '--no-sweep' cannot be used with '--sweep <CIDR>'" }
+    }
+    out
+}
+
+priv fn eprint(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn print(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s)) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, SysFfi, std.tasks.PoolTasks, terminal.TermWakeSys } { main_with_host() }
+}
+
+priv fn main_with_host() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, SysFfi, std.tasks.Tasks, terminal.TermWakeSys } {
+    let args = parse_args(std.os.args()) catch {
+        ArgError { message } => {
+            eprint("error: $message\n\nUsage: giddy [OPTIONS]\n\nFor more information, try '--help'.")
+            return 2
+        },
+    }
+    if args.help {
+        print(USAGE)
+        return 0
+    }
+    if args.version {
+        print("giddy $GIDDY_VERSION\n")
+        return 0
+    }
+    let ifaces = list_ifaces()
+    let default = default_index(ifaces)
+    if args.list_interfaces {
+        for i in 0..ifaces.len() {
+            let mark = if default == .Some(i) { "*" } else { " " }
+            let name = ifaces[i].name.clone()
+            let pad = if name.char_count() < 18 { " ".repeat(18 - name.char_count()) } else { "" }
+            print("$mark $name$pad ${ifaces[i].cidr()}\n")
+        }
+        return 0
+    }
+    if ifaces.is_empty() {
+        eprint("Error: no usable IPv4 interfaces found")
+        return 1
+    }
+    let idx = default ?? 0
+    if args.interface is .Some(name) {
+        let found: Option<u64> = .None
+        for i in 0..ifaces.len() { if ifaces[i].name == name && found.is_none() { found = .Some(i) } }
+        let .Some(f) = found else {
+            eprint("Error: interface ${std.text.fmt_quoted(name)} not found (try --list-interfaces)")
+            return 1
+        }
+        idx = f
+    }
+    if args.sweep is .Some(range) {
+        if !ifaces[idx].covers(range) {
+            eprint("Error: --sweep ${range.text()} is not within ${ifaces[idx].name} (${ifaces[idx].cidr()})")
+            return 1
+        }
+    }
+    let cfg = ScanConfig { interval_ms: args.interval * 1000, sweep: !args.no_sweep, rate: args.rate, range: args.sweep }
+    let app = App.new(ifaces, idx, cfg, Aliases.load(), Oui.load(), host_name(), now_ms())
+    if args.once || args.format.is_some() {
+        return run_once(mut app, args.format ?? .Table)
+    }
+    run_tui(mut app)
+}
+
+/// Headless mode: one discovery round, then the results.
+priv fn run_once(mut app: App, format: Format) -> u8 needs { std.os.Libc, SysFfi, std.tasks.Tasks, terminal.TermWakeSys, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let iface = app.current_iface()
+    eprint("scanning ${iface.name} (${iface.cidr()})…")
+    app.begin_scan()
+    let inbox = std.sync.Channel.new<Msg>(0)
+    let cfg = app.cfg.clone()
+    let em = Emit { gen: app.generation, waker: .None }
+    scope {
+            let scanner = fork { run_scan(iface, cfg, inbox, em) }
+            // After the first cycle, let the ARP poller pick up the last
+            // resolutions.
+            let settle_until: Option<u64> = .None
+            loop {
+                if settle_until is .Some(t) { if now_ms() >= t { break } }
+                let got = inbox.recv_timeout(100000000)
+                app.now_ms = now_ms()
+                let .Ok(msg) = got else { continue }
+                match msg {
+                    .Tick => {}
+                    .Scan { gen, ev } => {
+                        // Warnings would be TUI toasts; with no TUI, print them instead.
+                        if ev is .Error(message) { eprint("giddy: $message") }
+                        let done = ev is .CycleFinished(_)
+                        let _ = app.on_scan(gen, ev)
+                        if done && settle_until.is_none() { settle_until = .Some(now_ms() + 1500) }
+                    }
+                }
+            }
+            scanner.cancel()
+    }
+    std.sync.Channel.release(inbox)
+    app.rebuild_view()
+    let devices: Vec<Device> = []
+    for ip in app.view { if app.devices.lookup(ip) is .Some(d) { devices.push(d) } }
+    let wall = std.sys.Clock.wall().ns
+    print(render(format, iface, devices, if wall > 0 { (wall / 1000000000).to_u64() } else { 0 }))
+    0
+}

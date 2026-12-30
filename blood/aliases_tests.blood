@@ -1,0 +1,21 @@
+namespace giddy
+
+test "saves and reloads" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("giddy-aliases")?
+        let root = dir.path()
+        defer dir.close_quiet()
+        let path = std.path.join(std.path.join(root, "giddy"), "aliases")
+        let a = Aliases { path: .Some(path.clone()), map: Map.new() }
+        let mac = Mac { bits: 0x020000000001 }
+        a.set(mac, "Office printer")?
+        a.set(Mac { bits: 0x020000000002 }, "tab\there")?
+        assert std.sys.Fs.read_text(path)? == "02:00:00:00:00:01\tOffice printer\n02:00:00:00:00:02\ttab here\n"
+        // No temporary file left behind.
+        assert std.sys.Fs.list(std.path.join(root, "giddy"))?.len() == 1
+        a.set(mac, "")?
+        assert !std.sys.Fs.read_text(path)?.contains("Office")
+        let b = Aliases.parse(.None, std.sys.Fs.read_text(path)?)
+        assert b.get(Mac { bits: 0x020000000002 }) == .Some("tab here")
+    }
+}

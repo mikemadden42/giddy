@@ -1,0 +1,240 @@
+namespace giddy
+
+// --- NetBIOS
+
+test "netbios request encodes wildcard" {
+    let req = netbios_request(1)
+    let v = req.view_of()
+    assert v.len() == 50
+    assert v[12] == 32 && v[13] == 'C' && v[14] == 'K'
+    assert v[15] == 'A'
+    assert v[46] == 0 && v[47] == 0x21 && v[48] == 0 && v[49] == 1
+}
+
+priv fn nb_entry(mut b: std.bytes.Bytes, name: str, suffix: u8, flags: u16) {
+    b.push_str(name)
+    if name.len() < 15 { b.push_str(" ".repeat(15 - name.len())) }
+    b.push_byte(suffix)
+    b.push_u16_be(flags)
+}
+
+priv fn nb_response(entries: std.bytes.Bytes, count: u8, mac: Vec<u8>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x67, 0x64, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0])
+    netbios_encode_name(mut b, "*")
+    b.push_bytes([0, 0x21, 0, 1, 0, 0, 0, 0])
+    let rdata = std.bytes.Bytes.new()
+    rdata.push_byte(count)
+    rdata.push_bytes(entries.view_of())
+    rdata.push_bytes(mac)
+    for _ in 0..40u64 { rdata.push_byte(0) }
+    b.push_u16_be(rdata.len().to_u16())
+    b.push_bytes(rdata.view_of())
+    b
+}
+
+test "parses windows name table" {
+    let e = std.bytes.Bytes.new()
+    nb_entry(mut e, "DESKTOP-7Q2LM", 0x00, 0x0400)
+    nb_entry(mut e, "WORKGROUP", 0x00, 0x8400)
+    nb_entry(mut e, "DESKTOP-7Q2LM", 0x20, 0x0400)
+    e.push_bytes([1, 2])
+    e.push_str("__MSBROWSE__")
+    e.push_bytes([2, 1, 0x84, 0])
+    let buf = nb_response(e, 4, [0xc8, 0x4b, 0xd6, 0x00, 0x00, 0x0b])
+    let .Some(rec) = parse_netbios(buf.view_of(), ip_from_octets(10, 0, 0, 41)) else { fail std.NotFound {} }
+    assert rec.name == .Some("DESKTOP-7Q2LM")
+    assert rec.group == .Some("WORKGROUP")
+    assert (rec.mac ?? Mac { bits: 0 }).text() == "c8:4b:d6:00:00:0b"
+}
+
+test "samba server name without mac" {
+    let e = std.bytes.Bytes.new()
+    nb_entry(mut e, "NAS", 0x20, 0x0400)
+    nb_entry(mut e, "HOME", 0x00, 0x8400)
+    let buf = nb_response(e, 2, [0, 0, 0, 0, 0, 0])
+    let .Some(rec) = parse_netbios(buf.view_of(), ip_from_octets(10, 0, 0, 9)) else { fail std.NotFound {} }
+    assert rec.name == .Some("NAS")
+    assert rec.mac.is_none()
+}
+
+test "macos empty name table" {
+    let buf = nb_response(std.bytes.Bytes.new(), 0, [0x50, 0xa6, 0xd8, 0x00, 0x00, 0x08])
+    let .Some(rec) = parse_netbios(buf.view_of(), ip_from_octets(10, 0, 0, 73)) else { fail std.NotFound {} }
+    assert rec.name.is_none()
+    assert rec.mac.is_some()
+}
+
+test "netbios rejects queries and truncation" {
+    let e = std.bytes.Bytes.new()
+    nb_entry(mut e, "PC", 0x00, 0)
+    let buf = nb_response(e, 1, [0, 0, 0, 0, 0, 0])
+    let v = buf.view_of().to_vec()
+    assert parse_netbios(v.view_of()[0..60], 1).is_none()
+    v[2] = 0
+    assert parse_netbios(v, 1).is_none()
+}
+
+// --- Ubiquiti
+
+priv fn tlv(mut b: std.bytes.Bytes, kind: u8, value: str) {
+    b.push_byte(kind)
+    b.push_u16_be(value.len().to_u16())
+    b.push_str(value)
+}
+
+priv fn ubnt_packet(version: u8, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(version)
+    out.push_byte(0)
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "parses ubiquiti reply" {
+    let ip = ip_from_octets(172, 16, 26, 109)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([0x01, 0, 6, 0x80, 0x2a, 0xa8, 0x89, 0xb7, 0xe7])
+    body.push_bytes([0x02, 0, 10, 0x80, 0x2a, 0xa8, 0x89, 0xb7, 0xe7, 172, 16, 26, 109])
+    tlv(mut body, 0x03, "BZ.qca956x.v6.6.77.15402.240104.1543")
+    tlv(mut body, 0x0b, "chapel-uap")
+    tlv(mut body, 0x0c, "U7PG2")
+    tlv(mut body, 0x14, "UAP-AC-Pro-Gen2")
+    tlv(mut body, 0x15, "U7PG2")
+    let .Some(rec) = parse_ubnt(ubnt_packet(1, body).view_of(), ip) else { fail std.NotFound {} }
+    assert rec.hostname == .Some("chapel-uap")
+    assert rec.model == .Some("UAP-AC-Pro-Gen2")
+    assert rec.firmware == .Some("BZ.qca956x.v6.6.77.15402.240104.1543")
+    assert (rec.mac ?? Mac { bits: 0 }).text() == "80:2a:a8:89:b7:e7"
+
+    // A code stands in when that's all there is.
+    let b2 = std.bytes.Bytes.new()
+    tlv(mut b2, 0x0c, "U7PG2")
+    assert (parse_ubnt(ubnt_packet(2, b2).view_of(), ip) ?? UbntRecord { ip, hostname: .None, model: .None, firmware: .None, mac: .None }).model == .Some("U7PG2")
+    // The longest wins whichever field it's in; ties go to Model.
+    let b3 = std.bytes.Bytes.new()
+    tlv(mut b3, 0x0c, "USW-Pro-24")
+    tlv(mut b3, 0x15, "US24PRO")
+    assert (parse_ubnt(ubnt_packet(2, b3).view_of(), ip) ?? UbntRecord { ip, hostname: .None, model: .None, firmware: .None, mac: .None }).model == .Some("USW-Pro-24")
+    let b4 = std.bytes.Bytes.new()
+    tlv(mut b4, 0x0c, "AAAA")
+    tlv(mut b4, 0x15, "BBBB")
+    assert (parse_ubnt(ubnt_packet(2, b4).view_of(), ip) ?? UbntRecord { ip, hostname: .None, model: .None, firmware: .None, mac: .None }).model == .Some("BBBB")
+}
+
+test "ubiquiti ignores requests and garbage" {
+    for req in ubnt_requests() { assert parse_ubnt(req, 1).is_none() }
+    assert parse_ubnt(std.bytes.of_str("HTTP/1.1 200 OK"), 1).is_none()
+    // A field claiming more bytes than the packet holds.
+    let bad: Vec<u8> = [1, 0, 0, 5, 0x0b, 0, 9, 'a', 'b']
+    assert parse_ubnt(bad, 1).is_none()
+    // Control characters can't reach the terminal.
+    let b = std.bytes.Bytes.new()
+    tlv(mut b, 0x0b, "ap\u{1b}[31m-1")
+    let .Some(rec) = parse_ubnt(ubnt_packet(1, b).view_of(), 1) else { fail std.NotFound {} }
+    assert rec.hostname == .Some("ap[31m-1")
+}
+
+// --- HTTP
+
+test "orbi login prompt" {
+    let info = parse_http("HTTP/1.0 401 Unauthorized\r\nServer: uhttpd/1.0.0\r\nWWW-Authenticate: Basic realm=\"NETGEAR Orbi\"\r\n\r\n<html><head><title> 401 Authorization</title></head></html>")
+    assert info.server == .Some("uhttpd/1.0.0")
+    assert info.realm == .Some("NETGEAR Orbi")
+    assert info.title == .Some("401 Authorization")
+}
+
+test "title is decoded and collapsed" {
+    assert parse_http("HTTP/1.1 200 OK\r\n\r\n<HTML><Title lang=en>\n  Living Room &amp;\tDen </TITLE>").title == .Some("Living Room & Den")
+    assert parse_http("garbage").title.is_none()
+    let moved = "HTTP/1.1 301 Moved Permanently\r\nServer: nginx\r\n\r\n<title>301 Moved Permanently</title>"
+    assert parse_http(moved).title.is_none()
+    assert parse_http(moved).server == .Some("nginx")
+}
+
+priv fn redirect_to(loc: str) -> str { "HTTP/1.1 302 Found\r\nLocation: $loc\r\n\r\n" }
+
+test "redirects only follow same host http" {
+    let ip = ip_from_octets(10, 0, 0, 3)
+    assert same_host_redirect(redirect_to("/login.html"), ip) == .Some("/login.html")
+    assert same_host_redirect(redirect_to("http://10.0.0.3:80/ui/"), ip) == .Some("/ui/")
+    assert same_host_redirect(redirect_to("https://10.0.0.3/"), ip).is_none()
+    assert same_host_redirect(redirect_to("http://example.com/x"), ip).is_none()
+    assert same_host_redirect(redirect_to("//example.com/x"), ip).is_none()
+    assert same_host_redirect("HTTP/1.1 200 OK\r\nLocation: /x\r\n\r\n", ip).is_none()
+}
+
+test "long text is truncated" {
+    assert clean_text("a  b\u{7}c", 10) == "a bc"
+    assert clean_text("xxxxxxxxxxxxxxxxxxxx", 5) == "xxxx…"
+    assert parse_ssh_banner(std.bytes.of_str("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n")) == .Some("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13")
+    assert parse_ssh_banner(std.bytes.of_str("HTTP/1.0 400\r\n")).is_none()
+}
+
+// --- SSDP
+
+test "parses upnp description" {
+    let xml = "<root><device><deviceType>x</deviceType><friendlyName>Living Room &amp; Den</friendlyName><manufacturer>Sonos, Inc.</manufacturer><modelName>One</modelName></device></root>"
+    assert xml_tag(xml, "friendlyName") == .Some("Living Room & Den")
+    assert xml_tag(xml, "manufacturer") == .Some("Sonos, Inc.")
+    assert xml_tag(xml, "modelNumber").is_none()
+    assert xml_tag("<friendlyName>TV\u{1b}[2J\u{1b}]0;pwned\u{7}</friendlyName>", "friendlyName") == .Some("TV[2J]0;pwned")
+}
+
+test "parses search reply" {
+    let reply = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: upnp:rootdevice\r\nLOCATION: http://10.0.0.1:5000/rootDesc.xml\r\nSERVER: Linux UPnP/1.1 MiniUPnPd/2.1\r\n\r\n"
+    let .Some(rec) = parse_ssdp(reply, ip_from_octets(10, 0, 0, 1)) else { fail std.NotFound {} }
+    assert rec.location == .Some("http://10.0.0.1:5000/rootDesc.xml")
+    assert rec.st == .Some("upnp:rootdevice")
+    let .Some(u) = parse_desc_url("http://10.0.0.1:5000/rootDesc.xml") else { fail std.NotFound {} }
+    assert u.host == ip_from_octets(10, 0, 0, 1) && u.port == 5000 && u.path == "/rootDesc.xml"
+    assert parse_desc_url("http://router.lan/desc.xml").is_none()
+    assert parse_ssdp("NOTIFY * HTTP/1.1\r\nNTS: ssdp:byebye\r\n\r\n", 1).is_none()
+}
+
+// --- ARP
+
+test "ip neigh" {
+    let e = parse_ip_neigh("10.0.0.1 lladdr 3c:37:86:00:00:01 router REACHABLE\n10.0.0.5 lladdr 70:f0:88:00:00:03 STALE\n10.0.0.9  FAILED\n10.0.0.10 INCOMPLETE\n")
+    assert e.len() == 2
+    assert e[0].active && !e[1].active
+    assert e[1].mac.text() == "70:f0:88:00:00:03"
+}
+
+test "proc arp" {
+    let text = "IP address       HW type     Flags       HW address            Mask     Device\n10.0.0.38        0x1         0x2         28:ec:95:00:00:04     *        eth0\n10.0.0.39        0x1         0x0         00:00:00:00:00:00     *        eth0\n10.0.0.40        0x1         0x2         28:ec:95:00:00:05     *        wlan0\n"
+    let e = parse_proc_arp(text, "eth0")
+    assert e.len() == 1
+    assert e[0].ip == ip_from_octets(10, 0, 0, 38)
+}
+
+priv fn rt_msg(mut out: std.bytes.Bytes, index: u16, ip: u32, mac: Option<u64>) {
+    let m = std.bytes.Bytes.new()
+    for _ in 0..92u64 { m.push_byte(0) }
+    m.push_bytes([16, 2, 0, 0, ip_octet(ip, 0), ip_octet(ip, 1), ip_octet(ip, 2), ip_octet(ip, 3), 0, 0, 0, 0, 0, 0, 0, 0])
+    // An incomplete entry has a sockaddr_dl with no address.
+    m.push_bytes([20, 18, 0, 0, 6, 0, if mac.is_some() { 6 } else { 0 }, 0])
+    let bits = mac ?? 0
+    for i in 0..6u64 { m.push_byte(((bits >> ((5 - i) * 8)) & 0xff).to_u8()) }
+    for _ in 0..6u64 { m.push_byte(0) }
+    let v = m.view_of().to_vec()
+    let len = v.len()
+    v[0] = (len & 0xff).to_u8()
+    v[1] = (len >> 8).to_u8()
+    v[4] = (index & 0xff).to_u8()
+    v[5] = (index >> 8).to_u8()
+    out.push_bytes(v)
+}
+
+test "rt msgs" {
+    let buf = std.bytes.Bytes.new()
+    rt_msg(mut buf, 4, ip_from_octets(10, 0, 0, 1), .Some(0x3c3786000001))
+    rt_msg(mut buf, 4, ip_from_octets(10, 0, 0, 2), .None)
+    rt_msg(mut buf, 7, ip_from_octets(10, 0, 0, 3), .Some(0x3c3786000002))
+    rt_msg(mut buf, 4, ip_from_octets(10, 0, 0, 255), .Some(0xffffffffffff))
+    let e = parse_rt_msgs(buf.view_of(), 4)
+    assert e.len() == 1
+    assert e[0].ip == ip_from_octets(10, 0, 0, 1)
+    assert e[0].mac.text() == "3c:37:86:00:00:01"
+}

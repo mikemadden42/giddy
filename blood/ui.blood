@@ -1,0 +1,495 @@
+namespace giddy
+
+// The interactive view.
+
+priv fn accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(6) }
+priv fn muted() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(8) }
+priv fn ansi(i: u8) -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(i) }
+priv fn highlight() -> ui.tokens.PackedColor { ui.tokens.PackedColor.indexed(237) }
+
+/// A request for the scanner supervisor: scan `iface` as generation `gen`.
+pub struct Start {
+    pub gen: u64
+    pub iface: Iface
+    pub cfg: ScanConfig
+}
+
+priv fn start_of(a: App) -> Start { Start { gen: a.generation, iface: a.current_iface(), cfg: a.cfg.clone() } }
+
+/// Runs one scanner at a time: each `Start` cancels the current scan and
+/// begins the next. Ends, cancelling the last scan, when `cmds` closes.
+priv fn supervise(cmds: std.sync.Channel<Start>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, SysFfi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let next: Option<Start> = if (try cmds.recv()) is .Ok(s) { .Some(s) } else { .None }
+    while next is .Some(s) { next = scan_until_next(s, cmds, inbox, waker) }
+}
+
+/// Scans until the next `Start` arrives (returned) or `cmds` closes.
+priv fn scan_until_next(s: Start, cmds: std.sync.Channel<Start>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Option<Start> needs { std.tasks.Tasks, terminal.TermWakeSys, std.os.Libc, SysFfi, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let em = Emit { gen: s.gen, waker: .Some(waker) }
+    let next: Option<Start> = .None
+    scope {
+        let scanner = fork { run_scan(s.iface, s.cfg, inbox, em) }
+        next = if (try cmds.recv()) is .Ok(n) { .Some(n) } else { .None }
+        scanner.cancel()
+    }
+    next
+}
+
+/// Ticks the UI every 200 ms so the spinner, countdown and ages move.
+priv fn ticker(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, stop: std.sync.Channel<u8>) needs { terminal.TermWakeSys } {
+    loop {
+        if stop.recv_timeout(200000000) is .Ok(_) { break }
+        if std.tasks.scope_cancelled() { break }
+        inbox.send(.Tick)
+        let _ = waker.wake()
+    }
+}
+
+pub fn run_tui(mut app: App) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SysFfi, std.tasks.Tasks, terminal.TermWakeSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "giddy" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(0)
+    let cmds = std.sync.Channel.new<Start>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    app.begin_scan()
+    cmds.send(start_of(app))
+    let status: i32 = 0
+    scope {
+        let sup = fork { supervise(cmds, inbox, waker) }
+        let tick = fork { ticker(inbox, waker, stop) }
+        status = tui.run(
+            mut rt, mut app, config, wake, inbox,
+            { mut a, mut v => draw(mut a, mut v) },
+            { mut a, move msg => on_msg(mut a, msg) },
+            { mut a, ev, _ => on_event(mut a, ev, cmds) },
+        )
+        std.sync.Channel.close(cmds)
+        stop.send(1)
+        sup.join_ok()
+        tick.join_ok()
+    }
+    std.sync.Channel.release(cmds)
+    std.sync.Channel.release(stop)
+    std.sync.Channel.release(inbox)
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn on_msg(mut a: App, msg: Msg) -> tui.Action {
+    match msg {
+        .Tick => a.on_tick(now_ms()),
+        .Scan { gen, ev } => {
+            a.now_ms = now_ms()
+            if a.on_scan(gen, ev) { a.rebuild_view() }
+        }
+    }
+    .Redraw
+}
+
+priv fn on_event(mut a: App, ev: terminal.Event, cmds: std.sync.Channel<Start>) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    a.now_ms = now_ms()
+    let effect = a.on_key(code, mods)
+    if a.clipboard is .Some(seq) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(seq))
+        a.clipboard = .None
+    }
+    match effect {
+        .Quit => .Quit,
+        .Restart => {
+            cmds.send(start_of(a))
+            .Redraw
+        }
+        .None => .Redraw,
+    }
+}
+
+priv fn spinner(a: App) -> str { tui.kit.spinner_glyph(a.frame) }
+
+pub fn draw(mut a: App, mut v: tui.View<Msg>) {
+    let width = v.width()
+    let height = v.height()
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        draw_header(a, mut v)
+        let body_h: u16 = if height > 2 { height - 2 } else { 1 }
+        if a.details {
+            let lines = detail_lines(a)
+            if width >= 130 {
+                v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                    draw_table(mut a, mut v, body_h)
+                    draw_details(mut v, lines, tui.Box { width: .fixed(52), height: .Fill })
+                }
+            } else {
+                let want = lines.len() + 3
+                let half = body_h.to_u64() / 2
+                let dh0 = if want < half { want } else { half }
+                let dh = if dh0 < 5 { 5 } else { dh0 }
+                let table_h = if body_h.to_u64() > dh { body_h.to_u64() - dh } else { 1 }
+                draw_table(mut a, mut v, table_h.to_u16())
+                draw_details(mut v, lines, tui.Box { width: .Fill, height: .fixed(dh.to_u16()) })
+            }
+        } else {
+            draw_table(mut a, mut v, body_h)
+        }
+        draw_footer(a, mut v)
+    }
+    let mode = a.mode.clone()
+    match mode {
+        .Help => draw_help(mut v),
+        .Interfaces { cursor } => draw_interfaces(a, mut v, cursor),
+        .Alias { ip, input, .. } => draw_alias(mut v, ip, input),
+        _ => {}
+    }
+}
+
+priv fn draw_header(a: App, mut v: tui.View<Msg>) {
+    let iface = a.current_iface()
+    let st = a.status
+    let right = ""
+    let right_muted = false
+    if st.busy() {
+        let tasks: Vec<str> = []
+        for t in [Task.Sweep, Task.Mdns, Task.Ssdp, Task.NetBios, Task.Ubiquiti] {
+            if st.running & task_bit(t) == 0 { continue }
+            tasks.push(match t {
+                .Sweep => "sweep ${st.sweep_done}/${st.sweep_total}",
+                _ => t.label(),
+            })
+        }
+        right = "${spinner(a)} ${std.text.join(tasks, " · ")}"
+    } else if st.next_at_ms is .Some(next) {
+        let secs = if next > a.now_ms { (next - a.now_ms) / 1000 } else { 0 }
+        right = "● idle · next scan in ${secs}s"
+        right_muted = true
+    }
+    let count = a.devices.len()
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        v.rich(width: .Fill) { mut v =>
+            v.span(" giddy ", tui.Style { background: accent(), foreground: ansi(0), bold: true })
+            v.span(" v$GIDDY_VERSION  ", tui.Style { foreground: muted() })
+            v.span(iface.name, tui.Style { foreground: accent(), bold: true })
+            v.span(" ${iface.cidr()}")
+        }
+        v.rich() { mut v =>
+            if right_muted { v.span(right, tui.Style { foreground: muted() }) } else { v.span(right) }
+            v.span("  ")
+            v.span("$count device${if count == 1 { "" } else { "s" }} ", tui.Style { bold: true })
+        }
+    }
+}
+
+priv fn draw_footer(a: App, mut v: tui.View<Msg>) {
+    let hints: Vec<(str, str)> = match a.mode {
+        .Filter => [("type", "filter"), ("enter", "done"), ("esc", "clear")],
+        .Alias { .. } => [("enter", "save (empty clears)"), ("esc", "cancel")],
+        .Interfaces { .. } => [("↑↓", "choose"), ("enter", "scan"), ("esc", "cancel")],
+        .Help => [("any key", "close")],
+        .Normal => [
+            ("↑↓/jk", "move"), ("enter", "details"), ("/", "filter"), ("s", "sort"), ("a", "alias"),
+            ("y/Y", "copy IP/MAC"), ("i", "interface"), ("r", "rescan"), ("?", "help"), ("q", "quit"),
+        ],
+    }
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        v.rich(width: .Fill) { mut v =>
+            v.span(" ")
+            for i in 0..hints.len() {
+                if i > 0 { v.span("  ") }
+                v.span(hints[i].0, tui.Style { foreground: accent(), bold: true })
+                v.span(" ${hints[i].1}", tui.Style { foreground: muted() })
+            }
+        }
+        if a.toast is .Some(msg) {
+            v.text(" $msg ", background: ansi(3), foreground: ansi(0))
+        }
+    }
+}
+
+priv struct Col {
+    title: str
+    width: tui.Sizing
+    right: bool
+}
+
+priv fn columns(width: u16) -> Vec<Col> {
+    let cols: Vec<Col> = [Col { title: "IP", width: .fixed(15), right: false }]
+    if width >= 95 { cols.push(Col { title: "Type", width: .fixed(10), right: false }) }
+    cols.push(Col { title: "Name", width: .fill_weight(3), right: false })
+    cols.push(Col { title: "MAC", width: .fixed(17), right: false })
+    if width >= 80 { cols.push(Col { title: "Manufacturer", width: .fill_weight(2), right: false }) }
+    if width >= 110 { cols.push(Col { title: "Via", width: .fixed(6), right: false }) }
+    cols.push(Col { title: "Seen", width: .fixed(5), right: true })
+    cols
+}
+
+/// One span of a cell: text plus colour, or muted/italic.
+priv struct Piece {
+    text: str
+    color: ui.tokens.PackedColor
+    italic: bool
+}
+
+priv fn piece(text: str, color: ui.tokens.PackedColor) -> Piece { Piece { text: text.clone(), color, italic: false } }
+
+priv fn plain(text: str) -> Piece { piece(text, ui.tokens.PackedColor.default()) }
+
+priv fn name_pieces(d: Device) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let name = d.display_name()
+    if name is .Some(n) {
+        out.push(if d.alias.is_some() { piece(n, ansi(3)) } else { plain(n) })
+    } else {
+        out.push(piece("—", muted()))
+    }
+    let says_gateway = if name is .Some(n) { std.text.lower(n).contains("gateway") } else { false }
+    if d.is_gateway && !says_gateway { out.push(piece(" gateway", ansi(5))) }
+    if d.is_self { out.push(piece(" (this device)", ansi(2))) }
+    out
+}
+
+priv fn vendor_pieces(d: Device) -> Vec<Piece> {
+    if d.manufacturer() is .Some(m) { return [plain(m)] }
+    if d.mac is .Some(mac) {
+        if mac.is_local() { return [Piece { text: "private address", color: muted(), italic: true }] }
+    }
+    []
+}
+
+priv fn source_pieces(d: Device) -> Vec<Piece> {
+    let badges: Vec<(u8, str, u8)> = [(SRC_ARP, "A", 4), (SRC_MDNS, "M", 2), (SRC_SSDP, "U", 5), (SRC_TCP, "T", 3), (SRC_NETBIOS, "N", 1), (SRC_UBIQUITI, "D", 6)]
+    let out: Vec<Piece> = []
+    for b in badges { out.push(if d.sources & b.0 != 0 { piece(b.1, ansi(b.2)) } else { piece("·", muted()) }) }
+    out
+}
+
+priv fn cell(mut v: tui.View<Msg>, col: Col, pieces: Vec<Piece>, dim: bool) {
+    let align: ui.tokens.TextAlign = if col.right { .End } else { .Start }
+    v.rich(width: col.width, height: .fixed(1), align: align) { mut v =>
+        for p in pieces {
+            let fg = if dim { muted() } else { p.color }
+            v.span(p.text, tui.Style { foreground: fg, italic: p.italic })
+        }
+    }
+}
+
+priv fn draw_table(mut a: App, mut v: tui.View<Msg>, height: u16) {
+    let width = v.width()
+    let total = a.devices.len()
+    let in_filter = a.mode is .Filter
+    // Border (2), title line (1) and header (1).
+    let rows: u64 = if height > 4 { (height - 4).to_u64() } else { 1 }
+    a.scroll_into_view(rows)
+    let cols = columns(if a.details && width >= 130 { width - 52 } else { width })
+    let stale_after = a.stale_after_ms()
+    v.col(tui.Box { width: .Fill, height: .fixed(height), border: .Rounded, border_color: muted(), padding: tui.Insets.x(1), clip: true }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            v.rich(width: .Fill) { mut v =>
+                v.span("Devices ", tui.Style { bold: true })
+                if a.filter.is_empty() {
+                    v.span("($total) ", tui.Style { foreground: accent() })
+                } else {
+                    v.span("(${a.view.len()}/$total) ", tui.Style { foreground: accent() })
+                }
+                if in_filter || !a.filter.is_empty() {
+                    v.span("/", tui.Style { foreground: ansi(3), bold: true })
+                    v.span("${a.filter}${if in_filter { "▏" } else { "" }}", tui.Style { foreground: ansi(3) })
+                }
+            }
+            v.text("sort: ${a.sort.label()} ${if a.sort_desc { "↓" } else { "↑" }}", foreground: muted())
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
+            v.text(" ", width: .fixed(1))
+            for c in cols { cell(mut v, c, [piece(c.title, accent())], false) }
+        }
+        if a.view.is_empty() {
+            let msg = if !a.filter.is_empty() {
+                "No devices match the filter"
+            } else if a.status.busy() || a.status.cycles == 0 {
+                "${spinner(a)} Discovering devices…"
+            } else {
+                "No devices found"
+            }
+            v.spacer(.Fill, .fixed(1))
+            v.text(msg, width: .Fill, align: .Center, foreground: muted())
+            return
+        }
+        let end = if a.offset + rows < a.view.len() { a.offset + rows } else { a.view.len() }
+        for i in a.offset..end {
+            let .Some(d) = a.devices.lookup(a.view[i]) else { continue }
+            let stale = a.now_ms > d.last_seen && a.now_ms - d.last_seen > stale_after
+            let selected = a.selected == .Some(i)
+            let bg = if selected { highlight() } else { ui.tokens.PackedColor.default() }
+            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2, background: bg }) { mut v =>
+                v.text(if selected { "▌" } else { " " }, width: .fixed(1), foreground: accent(), background: bg)
+                for c in cols {
+                    let pieces: Vec<Piece> = match c.title {
+                        "IP" => [plain(ip_text(d.ip))],
+                        "Type" => [piece(if classify(d) is .Some(k) { k.label() } else { "" }, ansi(4))],
+                        "Name" => name_pieces(d),
+                        "MAC" => [plain(if d.mac is .Some(m) { m.text() } else { "" })],
+                        "Manufacturer" => vendor_pieces(d),
+                        "Via" => source_pieces(d),
+                        _ => [plain(ago(if a.now_ms > d.last_seen { a.now_ms - d.last_seen } else { 0 }))],
+                    }
+                    cell(mut v, c, pieces, stale)
+                }
+            }
+        }
+    }
+}
+
+/// A details line: a label (or none for a heading) and its value.
+priv struct Line {
+    key: str
+    value: str
+    style: u8 // 0 plain field, 1 title, 2 section heading, 3 muted note, 4 service
+}
+
+priv fn add_field(mut lines: Vec<Line>, key: str, value: Option<str>) {
+    if value is .Some(v) { if !v.is_empty() { lines.push(Line { key: key.clone(), value: v.clone(), style: 0 }) } }
+}
+
+priv fn detail_lines(a: App) -> Vec<Line> {
+    let .Some(d) = a.selected_device() else { return [Line { key: "", value: "No device selected", style: 3 }] }
+    let lines: Vec<Line> = [Line { key: "", value: d.display_name() ?? "Unnamed device", style: 1 }, Line { key: "", value: "", style: 3 }]
+    add_field(mut lines, "IP", .Some(ip_text(d.ip)))
+    add_field(mut lines, "MAC", if d.mac is .Some(m) { .Some(if m.is_local() { "${m.text()} (randomized)" } else { m.text() }) } else { .None })
+    add_field(mut lines, "Type", if classify(d) is .Some(k) { .Some(k.label()) } else { .None })
+    add_field(mut lines, "Manufacturer", d.manufacturer())
+    add_field(mut lines, "Model", d.model())
+    add_field(mut lines, "mDNS host", if d.mdns_host is .Some(h) { .Some("$h.local") } else { .None })
+    add_field(mut lines, "NetBIOS name", d.netbios_name)
+    add_field(mut lines, "Workgroup", d.workgroup)
+    if d.ubnt is .Some(u) {
+        add_field(mut lines, "UniFi name", u.hostname)
+        add_field(mut lines, "Firmware", u.firmware)
+    }
+    add_field(mut lines, "DNS name", d.rdns)
+    if d.ssdp is .Some(s) {
+        add_field(mut lines, "UPnP name", s.friendly_name)
+        add_field(mut lines, "UPnP server", s.server)
+    }
+    if d.http is .Some(h) {
+        add_field(mut lines, "Web realm", h.realm)
+        add_field(mut lines, "Web title", h.title)
+        add_field(mut lines, "Web server", h.server)
+    }
+    // "SSH-2.0-OpenSSH_9.6p1 Ubuntu…" -> "OpenSSH_9.6p1 Ubuntu…"
+    if d.ssh_banner is .Some(b) {
+        let parts = b.splitn("-", 3)
+        add_field(mut lines, "SSH", .Some(if parts.len() == 3 { parts[2].clone() } else { b.clone() }))
+    }
+    if !d.open_ports.is_empty() {
+        let ports: Vec<str> = []
+        for p in d.ports_sorted() { ports.push("$p") }
+        add_field(mut lines, "Open ports", .Some(std.text.join(ports, ", ")))
+    }
+    add_field(mut lines, "Seen via", .Some(std.text.join(source_labels(d.sources), ", ")))
+    add_field(mut lines, "First seen", .Some("${ago(a.now_ms - d.first_seen)} ago"))
+    add_field(mut lines, "Last seen", .Some("${ago(if a.now_ms > d.last_seen { a.now_ms - d.last_seen } else { 0 })} ago"))
+    if !d.services.is_empty() {
+        lines.push(Line { key: "", value: "", style: 3 })
+        lines.push(Line { key: "", value: "Services", style: 2 })
+        for svc in d.service_types() {
+            let instance = clean_instance_name(d.services.lookup(svc) ?? "")
+            lines.push(Line { key: describe_service(svc), value: if looks_opaque(instance) { "" } else { instance }, style: 4 })
+        }
+    }
+    lines
+}
+
+priv fn draw_details(mut v: tui.View<Msg>, lines: Vec<Line>, layout: tui.Box) {
+    v.col(tui.Box { border: .Rounded, border_color: accent(), padding: tui.Insets.x(1), clip: true, ..layout }) { mut v =>
+        v.text("Details", bold: true)
+        for l in lines {
+            match l.style {
+                1 => v.text(l.value, bold: true, wrap: true, width: .Fill),
+                2 => v.text(l.value, foreground: accent(), bold: true),
+                3 => v.text(l.value, foreground: muted()),
+                4 => v.rich(width: .Fill) { mut v =>
+                    v.span("${pad_to(l.key, 20)} ")
+                    v.span(l.value, tui.Style { foreground: muted() })
+                },
+                _ => v.rich(width: .Fill, wrap: true) { mut v =>
+                    v.span(pad_to(l.key, 13), tui.Style { foreground: muted() })
+                    v.span(l.value)
+                },
+            }
+        }
+    }
+}
+
+pub fn pad_to(s: str, n: u64) -> str {
+    let c = s.char_count()
+    if c >= n { s.clone() } else { "$s${" ".repeat(n - c)}" }
+}
+
+priv fn popup(title: str, width: u16, height: u16) -> tui.Overlay {
+    tui.Overlay { width: .fixed(width), height: .fixed(height), border: .Rounded, border_color: accent(), padding: tui.Insets.x(1), background: ui.tokens.PackedColor.default() }
+}
+
+priv fn draw_interfaces(a: App, mut v: tui.View<Msg>, cursor: u64) {
+    v.overlay("ifaces", popup("Interface", 56, (a.ifaces.len() + 3).to_u16())) { mut v =>
+        v.text("Interface", bold: true)
+        for i in 0..a.ifaces.len() {
+            let bg = if i == cursor { highlight() } else { ui.tokens.PackedColor.default() }
+            v.rich(width: .Fill, background: bg) { mut v =>
+                v.span(if i == a.iface { "● " } else { "  " }, tui.Style { foreground: accent(), background: bg })
+                v.span(pad_to(a.ifaces[i].name, 18), tui.Style { bold: true, background: bg })
+                v.span(a.ifaces[i].cidr(), tui.Style { background: bg })
+            }
+        }
+    }
+}
+
+priv fn draw_alias(mut v: tui.View<Msg>, ip: u32, input: str) {
+    v.overlay("alias", popup("Alias", 50, 5)) { mut v =>
+        v.text("Alias", bold: true)
+        v.text("Name for ${ip_text(ip)}:", foreground: muted())
+        v.rich(width: .Fill) { mut v =>
+            v.span(input)
+            v.span("▏", tui.Style { foreground: accent() })
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>) {
+    let keys: Vec<(str, str)> = [
+        ("↑ ↓  j k", "Move selection"),
+        ("PgUp PgDn", "Page up / down"),
+        ("g G", "First / last device"),
+        ("Enter", "Toggle details panel"),
+        ("/", "Filter by IP, name, MAC, vendor"),
+        ("s  S", "Cycle sort column / reverse"),
+        ("a", "Set alias for device (by MAC)"),
+        ("y  Y", "Copy IP / MAC to clipboard"),
+        ("i", "Choose network interface"),
+        ("r", "Rescan now"),
+        ("q  Ctrl-C", "Quit"),
+    ]
+    v.overlay("help", popup("Keys", 52, (keys.len() + 6).to_u16())) { mut v =>
+        v.text("Keys", bold: true)
+        for k in keys {
+            v.rich(width: .Fill) { mut v =>
+                v.span(pad_to(k.0, 12), tui.Style { foreground: accent(), bold: true })
+                v.span(k.1)
+            }
+        }
+        v.text("")
+        v.text("Via column:", foreground: muted())
+        v.rich(width: .Fill) { mut v =>
+            v.span("A", tui.Style { foreground: ansi(4) })
+            v.span(" ARP  ", tui.Style { foreground: muted() })
+            v.span("M", tui.Style { foreground: ansi(2) })
+            v.span(" mDNS  ", tui.Style { foreground: muted() })
+            v.span("U", tui.Style { foreground: ansi(5) })
+            v.span(" UPnP/SSDP  ", tui.Style { foreground: muted() })
+            v.span("T", tui.Style { foreground: ansi(3) })
+            v.span(" TCP  ", tui.Style { foreground: muted() })
+            v.span("N", tui.Style { foreground: ansi(1) })
+            v.span(" NetBIOS", tui.Style { foreground: muted() })
+        }
+    }
+}

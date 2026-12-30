@@ -1,0 +1,426 @@
+namespace giddy
+
+// Wire and text formats for the discovery protocols: NetBIOS node status,
+// Ubiquiti discovery, HTTP banners, SSDP and the platform ARP tables. All
+// pure, so they're tested without a network.
+
+// --- NetBIOS (RFC 1002 NBSTAT) ---------------------------------------------
+
+pub const NETBIOS_PORT: u16 = 137
+priv const TYPE_NBSTAT: u16 = 0x21
+/// Name-table entry flag marking a group (shared) name rather than a host's own.
+priv const GROUP_FLAG: u16 = 0x8000
+
+/// NetBIOS "first-level" encoding: pad to 16 bytes with NULs, then split
+/// each byte into two nibbles written as 'A' + nibble.
+pub fn netbios_encode_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(32)
+    for i in 0..16u64 {
+        let b: u8 = if i < name.len() { name.byte(i) } else { 0 }
+        out.push_byte('A' + (b >> 4))
+        out.push_byte('A' + (b & 0x0f))
+    }
+    out.push_byte(0)
+}
+
+/// A node status request for the wildcard name `*`.
+pub fn netbios_request(id: u16) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(50)
+    buf.push_u16_be(id)
+    // flags, qd=1, an/ns/ar=0
+    buf.push_bytes([0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    netbios_encode_name(mut buf, "*")
+    buf.push_u16_be(TYPE_NBSTAT)
+    // class IN
+    buf.push_u16_be(1)
+    buf
+}
+
+priv fn be16(buf: [u8], at: u64) -> u16 { (buf[at].to_u16() << 8) | buf[at + 1].to_u16() }
+
+/// Names are space-padded OEM text.
+priv fn netbios_decode_name(raw: [u8]) -> str {
+    let s = ""
+    for b in raw {
+        if (b > 32 && b < 127) || b == 32 { s.push_byte(b) } else { s.push(" ") }
+    }
+    s.trim()
+}
+
+pub fn parse_netbios(buf: [u8], ip: u32) -> Option<NetBiosRecord> {
+    if buf.len() < 12 { return .None }
+    let flags = be16(buf, 2)
+    let answers = be16(buf, 6)
+    if flags & 0x8000 == 0 || answers == 0 { return .None }
+    // Skip the answer's name: either a pointer or length-prefixed labels.
+    let pos: u64 = 12
+    loop {
+        if pos >= buf.len() { return .None }
+        let len = buf[pos].to_u64()
+        if len & 0xc0 == 0xc0 {
+            pos += 2
+            break
+        }
+        pos += 1 + len
+        if len == 0 { break }
+    }
+    if pos + 11 > buf.len() { return .None }
+    if be16(buf, pos) != TYPE_NBSTAT { return .None }
+    // type, class, ttl, rdlength
+    pos += 10
+    let count = buf[pos].to_u64()
+    pos += 1
+    let name: Option<str> = .None
+    let server: Option<str> = .None
+    let group: Option<str> = .None
+    for _ in 0..count {
+        if pos + 18 > buf.len() { return .None }
+        let raw = netbios_decode_name(buf[pos..(pos + 15)])
+        let suffix = buf[pos + 15]
+        let is_group = be16(buf, pos + 16) & GROUP_FLAG != 0
+        pos += 18
+        if raw.is_empty() { continue }
+        // Suffix 0x00 is the workstation service, 0x20 the file server.
+        if suffix == 0x00 && !is_group && name.is_none() { name = .Some(raw) }
+        else if suffix == 0x20 && !is_group && server.is_none() { server = .Some(raw) }
+        else if suffix == 0x00 && is_group && group.is_none() { group = .Some(raw) }
+    }
+    // The statistics block starts with the adapter's MAC ("unit ID"). Samba
+    // reports zeros, so only keep a real address.
+    let mac: Option<Mac> = if pos + 6 <= buf.len() {
+        let m = Mac.from_bytes(buf[pos..(pos + 6)])
+        if m.usable() { .Some(m) } else { .None }
+    } else {
+        .None
+    }
+    let best = if name.is_some() { name } else { server }
+    .Some(NetBiosRecord { ip, name: best, group, mac })
+}
+
+// --- Ubiquiti discovery (UDP 10001) ----------------------------------------
+
+pub const UBNT_PORT: u16 = 10001
+priv const TLV_MAC: u8 = 0x01
+priv const TLV_FIRMWARE: u8 = 0x03
+priv const TLV_HOSTNAME: u8 = 0x0b
+// Product, model type and model (names as in Wireshark's UBDP dissector).
+// Firmware differs in which it sends and whether it holds a code like
+// `U7PG2` or a full name like `UAP-AC-Pro-Gen2`.
+priv const TLV_PRODUCT: u8 = 0x0c
+priv const TLV_MODEL_TYPE: u8 = 0x14
+priv const TLV_MODEL: u8 = 0x15
+
+/// Version 1 and version 2 discovery requests: version, command, zero
+/// length. Older firmware answers only v1, some newer only v2.
+pub fn ubnt_requests() -> Vec<Vec<u8>> { [[1, 0, 0, 0], [2, 8, 0, 0]] }
+
+priv fn tlv_text(value: [u8]) -> Option<str> {
+    let s = take_chars(sanitize(std.text.from_utf8_lossy(value)).trim(), 64)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Header: version (1 or 2), command, payload length (big endian), then
+/// fields of type (1 byte), length (2 bytes BE) and value.
+pub fn parse_ubnt(buf: [u8], ip: u32) -> Option<UbntRecord> {
+    if buf.len() < 4 || (buf[0] != 1 && buf[0] != 2) { return .None }
+    let len = be16(buf, 2).to_u64()
+    // Our own (or another scanner's) requests have an empty payload.
+    if len == 0 || 4 + len > buf.len() { return .None }
+    let end = 4 + len
+    let rec = UbntRecord { ip, hostname: .None, model: .None, firmware: .None, mac: .None }
+    let model: Option<str> = .None
+    let model_type: Option<str> = .None
+    let product: Option<str> = .None
+    let pos: u64 = 4
+    while end - pos >= 3 {
+        let kind = buf[pos]
+        let n = be16(buf, pos + 1).to_u64()
+        if pos + 3 + n > end { return .None }
+        let value = buf[(pos + 3)..(pos + 3 + n)]
+        pos += 3 + n
+        if kind == TLV_MAC && n == 6 { rec.mac = .Some(Mac.from_bytes(value)) }
+        else if kind == TLV_FIRMWARE { rec.firmware = tlv_text(value) }
+        else if kind == TLV_HOSTNAME { rec.hostname = tlv_text(value) }
+        else if kind == TLV_MODEL { model = tlv_text(value) }
+        else if kind == TLV_MODEL_TYPE { model_type = tlv_text(value) }
+        else if kind == TLV_PRODUCT { product = tlv_text(value) }
+    }
+    // The longest is the most descriptive; on a tie, the earliest in model,
+    // model type, product order.
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for m in [model, model_type, product] {
+        if m is .Some(s) {
+            if best.is_none() || s.len() > best_len {
+                best_len = s.len()
+                best = .Some(s.clone())
+            }
+        }
+    }
+    rec.model = best
+    if rec.hostname.is_some() || rec.model.is_some() || rec.mac.is_some() { .Some(rec) } else { .None }
+}
+
+// --- HTTP and SSH banners --------------------------------------------------
+
+/// Collapse whitespace, drop control characters and cap the length.
+pub fn clean_text(s: str, max: u64) -> str {
+    let collapsed = sanitize(std.text.join(s.split_whitespace(), " "))
+    if collapsed.char_count() > max {
+        let t = take_chars(collapsed, max - 1)
+        t.push("…")
+        return t
+    }
+    collapsed
+}
+
+/// The first line of an SSH greeting, if it is one.
+pub fn parse_ssh_banner(raw: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(raw)
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let line = lines[0].trim()
+    if line.starts_with("SSH-") { .Some(clean_text(line, 100)) } else { .None }
+}
+
+priv struct HttpParts {
+    head: str
+    body: str
+}
+
+priv fn split_response(resp: str) -> HttpParts {
+    if (try resp.split_once("\r\n\r\n")) is .Ok(p) { return HttpParts { head: p.before, body: p.after } }
+    if (try resp.split_once("\n\n")) is .Ok(p) { return HttpParts { head: p.before, body: p.after } }
+    HttpParts { head: resp.clone(), body: "" }
+}
+
+priv fn http_header(head: str, name: str) -> Option<str> {
+    let lines = head.lines()
+    for i in 1..lines.len() {
+        let .Ok(p) = try lines[i].split_once(":") else { continue }
+        if std.text.eq_ignore_ascii_case(p.before.trim(), name) {
+            let v = p.after.trim()
+            if !v.is_empty() { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// The second word of the status line, e.g. `301`.
+priv fn http_status(head: str) -> str {
+    let words = head.split_whitespace()
+    if words.len() >= 2 { words[1].clone() } else { "" }
+}
+
+pub fn parse_http(resp: str) -> HttpInfo {
+    let parts = split_response(resp)
+    if !parts.head.starts_with("HTTP/") { return HttpInfo.empty() }
+    let realm: Option<str> = .None
+    if http_header(parts.head, "WWW-Authenticate") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v)
+        if (try lower.find("realm=\"")) is .Ok(at) {
+            let start = at + 7
+            let rest: str = v[start..v.len()].clone()
+            if (try rest.find("\"")) is .Ok(len) {
+                let r = clean_text(rest[0..len], 80)
+                if !r.is_empty() { realm = .Some(r) }
+            }
+        }
+    }
+    // A redirect's body is a stub ("301 Moved Permanently"), not the device's page.
+    let redirect = http_status(parts.head).starts_with("3")
+    let server: Option<str> = if http_header(parts.head, "Server") is .Some(s) { .Some(clean_text(s, 80)) } else { .None }
+    HttpInfo { server, realm, title: if redirect { .None } else { html_title(parts.body) } }
+}
+
+priv fn html_title(body: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(body)
+    let .Ok(open) = try lower.find("<title") else { return .None }
+    let .Ok(gt) = try lower.find_from(">", open) else { return .None }
+    let start = gt + 1
+    let .Ok(end) = try lower.find_from("</title", start) else { return .None }
+    let raw: str = body[start..end].clone()
+    let text = raw.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
+    let t = clean_text(text, 80)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// The path of a 3xx `Location` that stays on this host over plain HTTP.
+pub fn same_host_redirect(resp: str, ip: u32) -> Option<str> {
+    let parts = split_response(resp)
+    if !http_status(parts.head).starts_with("3") { return .None }
+    let .Some(loc) = http_header(parts.head, "Location") else { return .None }
+    let path = ""
+    if (try loc.strip_prefix("http://")) is .Ok(rest) {
+        let authority = rest.clone()
+        let tail = ""
+        if (try rest.split_once("/")) is .Ok(p) {
+            authority = p.before
+            tail = p.after
+        }
+        let host = authority.strip_suffix(":80") ?? authority.clone()
+        if host != ip_text(ip) { return .None }
+        path = "/$tail"
+    } else if loc.starts_with("/") && !loc.starts_with("//") {
+        path = loc.clone()
+    } else {
+        return .None
+    }
+    if path == "/" { return .None }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b >= 127 { return .None }
+    }
+    .Some(path)
+}
+
+// --- SSDP ------------------------------------------------------------------
+
+pub const SSDP_PORT: u16 = 1900
+
+/// An SSDP search reply or NOTIFY announcement from `src`; `None` for other
+/// traffic and `ssdp:byebye`.
+pub fn parse_ssdp(text: str, src: u32) -> Option<SsdpRecord> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let first = lines[0].clone()
+    if !(first.starts_with("HTTP/1.1 200") || first.starts_with("NOTIFY")) { return .None }
+    if ssdp_header(lines, "NTS") is .Some(nts) {
+        if nts.contains("byebye") { return .None }
+    }
+    let st: Option<str> = if ssdp_header(lines, "ST") is .Some(s) { .Some(s) } else { ssdp_header(lines, "NT") }
+    .Some(SsdpRecord { ip: src, server: ssdp_header(lines, "SERVER"), location: ssdp_header(lines, "LOCATION"), st })
+}
+
+priv fn ssdp_header(lines: Vec<str>, name: str) -> Option<str> {
+    for l in lines {
+        let .Ok(p) = try l.split_once(":") else { continue }
+        let v = p.after.trim()
+        if std.text.eq_ignore_ascii_case(p.before.trim(), name) && !v.is_empty() { return .Some(sanitize(v)) }
+    }
+    .None
+}
+
+/// First `<tag>…</tag>` value (tolerating namespace prefixes), entity-decoded.
+pub fn xml_tag(text: str, tag: str) -> Option<str> {
+    let .Ok(at) = try text.find("$tag>") else { return .None }
+    let open = at + tag.len() + 1
+    let .Ok(close) = try text.find_from("<", open) else { return .None }
+    let raw: str = text[open..close].clone()
+    let v = raw.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+    let t = sanitize(v).trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// A UPnP description `LOCATION`, split into host, port and path. Only
+/// plain-HTTP URLs with a literal IPv4 host qualify.
+pub struct DescUrl {
+    pub host: u32
+    pub port: u16
+    pub authority: str
+    pub path: str
+}
+
+pub fn parse_desc_url(location: str) -> Option<DescUrl> {
+    let .Ok(rest) = try location.strip_prefix("http://") else { return .None }
+    let authority = rest.clone()
+    let path = "/"
+    if (try rest.split_once("/")) is .Ok(p) {
+        authority = p.before
+        path = "/${p.after}"
+    }
+    let host = authority.clone()
+    let port: u64 = 80
+    if (try authority.split_once(":")) is .Ok(p) {
+        host = p.before
+        port = std.num.parse_u64(p.after) ?? 0
+    }
+    if port == 0 || port > 65535 { return .None }
+    let .Some(ip) = ip_parse(host) else { return .None }
+    .Some(DescUrl { host: ip, port: port.to_u16(), authority, path })
+}
+
+pub fn parse_ssdp_description(text: str, ip: u32) -> SsdpDescription {
+    let model: Option<str> = if xml_tag(text, "modelName") is .Some(m) { .Some(m) } else { xml_tag(text, "modelDescription") }
+    SsdpDescription { ip, friendly_name: xml_tag(text, "friendlyName"), manufacturer: xml_tag(text, "manufacturer"), model }
+}
+
+// --- ARP tables ------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Neighbor {
+    pub ip: u32
+    pub mac: Mac
+    /// Recently confirmed reachable by the kernel. When the platform can't
+    /// tell us (e.g. `/proc/net/arp`), every complete entry counts.
+    pub active: bool
+}
+
+/// `10.0.0.1 lladdr 3c:37:86:00:00:01 router REACHABLE`
+pub fn parse_ip_neigh(text: str) -> Vec<Neighbor> {
+    let out: Vec<Neighbor> = []
+    for line in text.lines() {
+        let t = line.split_whitespace()
+        if t.is_empty() { continue }
+        let .Some(ip) = ip_parse(t[0]) else { continue }
+        let at = t.len()
+        for i in 0..t.len() { if t[i] == "lladdr" && at == t.len() { at = i } }
+        if at + 1 >= t.len() { continue }
+        let .Some(mac) = Mac.parse(t[at + 1]) else { continue }
+        let state = t[t.len() - 1].clone()
+        if state == "FAILED" || state == "INCOMPLETE" || !mac.usable() { continue }
+        let active = state == "REACHABLE" || state == "DELAY" || state == "PROBE"
+        out.push(Neighbor { ip, mac, active })
+    }
+    out
+}
+
+/// `IP address  HW type  Flags  HW address  Mask  Device`
+pub fn parse_proc_arp(text: str, dev: str) -> Vec<Neighbor> {
+    let out: Vec<Neighbor> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let c = lines[i].split_whitespace()
+        if c.len() < 6 || c[5] != dev { continue }
+        let hex = c[2].strip_prefix("0x") ?? c[2].clone()
+        let fb = std.text.from_hex(if hex.len() % 2 == 1 { "0$hex" } else { hex }) ?? []
+        let flags: u64 = if fb.is_empty() { 0 } else { fb[fb.len() - 1].to_u64() }
+        let .Some(mac) = Mac.parse(c[3]) else { continue }
+        let .Some(ip) = ip_parse(c[0]) else { continue }
+        // ATF_COM: a completed entry.
+        if flags & 0x2 != 0 && mac.usable() { out.push(Neighbor { ip, mac, active: true }) }
+    }
+    out
+}
+
+/// Walk Darwin `rt_msghdr` records on interface `if_index`. Each header is
+/// followed by `RTA_DST` (a `sockaddr_in`) then `RTA_GATEWAY` (a
+/// `sockaddr_dl` with the MAC). Fields are in host (little-endian) order.
+pub fn parse_rt_msgs(buf: [u8], if_index: u16) -> Vec<Neighbor> {
+    // size_of::<rt_msghdr>() on Darwin
+    let hdr: u64 = 92
+    let out: Vec<Neighbor> = []
+    let at: u64 = 0
+    while buf.len() - at >= hdr {
+        let msglen = (buf[at].to_u64()) | (buf[at + 1].to_u64() << 8)
+        if msglen < hdr || msglen > buf.len() - at { break }
+        let msg = at
+        at += msglen
+        let index = (buf[msg + 4].to_u16()) | (buf[msg + 5].to_u16() << 8)
+        if index != if_index { continue }
+        let dst = msg + hdr
+        let msg_end = msg + msglen
+        // sockaddr_in: len, family (AF_INET = 2), port, addr. Padded to 4 bytes.
+        if msg_end - dst < 8 || buf[dst + 1] != 2 { continue }
+        let ip = ip_from_octets(buf[dst + 4], buf[dst + 5], buf[dst + 6], buf[dst + 7])
+        let salen = buf[dst].to_u64()
+        let gw = dst + ((salen + 3) / 4) * 4
+        // sockaddr_dl: len, family (AF_LINK = 18), index, type, nlen, alen, slen, data.
+        if gw + 8 > msg_end || buf[gw + 1] != 18 || buf[gw + 6] != 6 { continue }
+        let start = gw + 8 + buf[gw + 5].to_u64()
+        if start + 6 > msg_end { continue }
+        let mac = Mac.from_bytes(buf[start..(start + 6)])
+        if mac.usable() { out.push(Neighbor { ip, mac, active: true }) }
+    }
+    out
+}
