@@ -1,0 +1,646 @@
+namespace giddy
+
+// Application state and input handling.
+
+@derive(Copy, Eq)
+pub enum SortKey {
+    Ip,
+    Name,
+    Type,
+    Manufacturer,
+    LastSeen,
+}
+
+pub fn SortKey.label(k: SortKey) -> str {
+    match k {
+        .Ip => "IP",
+        .Name => "name",
+        .Type => "type",
+        .Manufacturer => "manufacturer",
+        .LastSeen => "last seen",
+    }
+}
+
+pub fn SortKey.next(k: SortKey) -> SortKey {
+    match k {
+        .Ip => .Name,
+        .Name => .Type,
+        .Type => .Manufacturer,
+        .Manufacturer => .LastSeen,
+        .LastSeen => .Ip,
+    }
+}
+
+pub enum Mode {
+    Normal,
+    Filter,
+    /// Naming a device. Its MAC and IP are captured when the prompt opens,
+    /// since rows can move under the cursor while the user types.
+    Alias { mac: Mac, ip: u32, input: str },
+    Interfaces { cursor: u64 },
+    Help,
+}
+
+/// Bit for a task in `ScanStatus.running`.
+pub fn task_bit(t: Task) -> u8 {
+    match t {
+        .Sweep => 1,
+        .Mdns => 2,
+        .Ssdp => 4,
+        .NetBios => 8,
+        .Ubiquiti => 16,
+    }
+}
+
+pub struct ScanStatus {
+    pub sweep_done: u64
+    pub sweep_total: u64
+    pub sweep_seen: bool
+    /// Discovery tasks currently in progress (`task_bit` flags).
+    pub running: u8
+    pub cycles: u64
+    pub next_at_ms: Option<u64>
+    /// When the current discovery cycle began (scan start, or the end of
+    /// the previous cycle), and how long the last full cycle took, wait
+    /// included. A /16 sweep makes cycles minutes long.
+    pub cycle_started_ms: Option<u64>
+    pub last_cycle_ms: u64
+}
+
+pub fn ScanStatus.new(cycles: u64, started: Option<u64>) -> ScanStatus {
+    ScanStatus { sweep_done: 0, sweep_total: 0, sweep_seen: false, running: 0, cycles, next_at_ms: .None, cycle_started_ms: started, last_cycle_ms: 0 }
+}
+
+pub fn ScanStatus.busy(s: ScanStatus) -> bool { s.running != 0 }
+
+/// What the event loop should do after input: nothing, or (re)start the
+/// scanner, or quit.
+@derive(Copy, Eq)
+pub enum Effect {
+    None,
+    Restart,
+    Quit,
+}
+
+pub struct App {
+    pub ifaces: Vec<Iface>
+    pub iface: u64
+    pub devices: Map<u32, Device>
+    /// Filtered, sorted device IPs as displayed.
+    pub view: Vec<u32>
+    pub selected: Option<u64>
+    /// First visible row of the table.
+    pub offset: u64
+    pub sort: SortKey
+    pub sort_desc: bool
+    pub filter: str
+    pub mode: Mode
+    pub details: bool
+    pub status: ScanStatus
+    pub toast: Option<str>
+    pub toast_at_ms: u64
+    pub cfg: ScanConfig
+    pub frame: u64
+    pub aliases: Aliases
+    pub oui: Oui
+    /// Device the user navigated to; the selection follows it across
+    /// re-sorts. Until they move, the selection stays at the top.
+    pub pinned: Option<u32>
+    pub generation: u64
+    /// This machine's host name, shown for our own row.
+    pub host_name: Option<str>
+    /// Text waiting to go to the terminal clipboard (OSC 52).
+    pub clipboard: Option<str>
+    pub now_ms: u64
+}
+
+pub fn App.new(move ifaces: Vec<Iface>, iface: u64, move cfg: ScanConfig, move aliases: Aliases, move oui: Oui, host_name: Option<str>, now: u64) -> App {
+    App {
+        ifaces
+        iface
+        devices: Map.new()
+        view: []
+        selected: .None
+        offset: 0
+        sort: .Ip
+        sort_desc: false
+        filter: ""
+        mode: .Normal
+        details: false
+        status: ScanStatus.new(0, .None)
+        toast: .None
+        toast_at_ms: 0
+        cfg
+        frame: 0
+        aliases
+        oui
+        pinned: .None
+        generation: 0
+        host_name: host_name.clone()
+        clipboard: .None
+        now_ms: now
+    }
+}
+
+pub fn App.current_iface(a: App) -> Iface { a.ifaces[a.iface].clone() }
+
+/// How long a device can go unseen before its row is dimmed. At least one
+/// and a half discovery cycles, so a long sweep (e.g. `--sweep` over a /16)
+/// doesn't dim devices it just hasn't reached again yet.
+pub fn App.stale_after_ms(a: App) -> u64 {
+    let base = if a.cfg.interval_ms * 3 > 90000 { a.cfg.interval_ms * 3 } else { 90000 }
+    let current: u64 = if a.status.cycle_started_ms is .Some(t) { if a.now_ms > t { a.now_ms - t } else { 0 } } else { 0 }
+    let longest = if a.status.last_cycle_ms > current { a.status.last_cycle_ms } else { current }
+    let stretched = longest * 3 / 2
+    if stretched > base { stretched } else { base }
+}
+
+/// Begin a new scan generation on the current interface. The caller starts
+/// the scanner task for `a.generation`.
+pub fn App.begin_scan(mut a: App) {
+    a.generation += 1
+    a.status = ScanStatus.new(a.status.cycles, .Some(a.now_ms))
+    a.add_self()
+}
+
+priv fn App.add_self(mut a: App) {
+    let iface = a.current_iface()
+    let dev = a.devices.lookup(iface.ip) ?? Device.new(iface.ip, a.now_ms)
+    dev.is_self = true
+    if iface.mac is .Some(m) { dev.set_mac(m) }
+    if dev.rdns.is_none() { dev.rdns = a.host_name.clone() }
+    a.devices.insert(iface.ip, dev)
+    a.refresh(iface.ip)
+    a.rebuild_view()
+}
+
+pub fn App.switch_iface(mut a: App, idx: u64) {
+    if idx != a.iface {
+        a.iface = idx
+        a.devices = Map.new()
+        a.selected = .None
+        a.offset = 0
+        a.pinned = .None
+    }
+    a.begin_scan()
+    let i = a.current_iface()
+    a.show_toast("Scanning ${i.name} (${i.cidr()})")
+}
+
+pub fn App.selected_device(a: App) -> Option<Device> {
+    let .Some(i) = a.selected else { return .None }
+    if i >= a.view.len() { return .None }
+    a.devices.lookup(a.view[i])
+}
+
+pub fn App.show_toast(mut a: App, msg: str) {
+    a.toast = .Some(msg.clone())
+    a.toast_at_ms = a.now_ms
+}
+
+pub fn App.on_tick(mut a: App, now: u64) {
+    a.now_ms = now
+    a.frame += 1
+    if a.toast.is_some() && now - a.toast_at_ms > 4000 { a.toast = .None }
+    // We know we're alive; keep our own row fresh.
+    let me = a.current_iface().ip
+    if a.devices.lookup(me) is .Some(d) {
+        d.touch(now)
+        a.devices.insert(me, d)
+    }
+    if a.sort == .LastSeen { a.rebuild_view() }
+}
+
+/// The device at `ip`, created if new (with what the interface says about it).
+priv fn App.entry(a: App, ip: u32) -> Device {
+    if a.devices.lookup(ip) is .Some(d) { return d }
+    let iface = a.current_iface()
+    let d = Device.new(ip, a.now_ms)
+    d.is_gateway = iface.gateway == .Some(ip)
+    d.is_self = ip == iface.ip
+    d
+}
+
+/// Bring a device's vendor and alias up to date with its MAC.
+priv fn App.refresh(mut a: App, ip: u32) {
+    let .Some(d) = a.devices.lookup(ip) else { return }
+    if d.mac is .Some(m) {
+        if d.vendor_mac != .Some(m) {
+            d.vendor = a.oui.lookup(m)
+            d.vendor_mac = .Some(m)
+        }
+        d.alias = a.aliases.get(m)
+    } else {
+        d.alias = .None
+    }
+    a.devices.insert(ip, d)
+}
+
+/// Apply one scanner event. Returns whether the device list may have changed.
+pub fn App.on_scan(mut a: App, gen: u64, ev: ScanEvent) -> bool {
+    if gen != a.generation { return false }
+    let now = a.now_ms
+    let stale_after = a.stale_after_ms()
+    match ev {
+        .Neighbor { ip, mac, active } => {
+            let d = a.entry(ip)
+            let is_new = d.sources & SRC_ARP == 0 || d.mac != .Some(mac)
+            d.sources = d.sources | SRC_ARP
+            d.set_mac(mac)
+            if active || is_new { d.touch(now) }
+            a.devices.insert(ip, d)
+            if active || is_new {
+                for old in superseded(a.devices, ip, mac, now, stale_after) { let _ = a.devices.remove(old) }
+            }
+            a.refresh(ip)
+        }
+        .Alive { ip, open_port } => {
+            let d = a.entry(ip)
+            d.sources = d.sources | SRC_TCP
+            if open_port is .Some(p) { let _ = d.open_ports.insert(p) }
+            d.touch(now)
+            a.devices.insert(ip, d)
+        }
+        .Mdns(rec) => {
+            let d = a.entry(rec.ip)
+            d.apply_mdns(rec, now)
+            a.devices.insert(rec.ip, d)
+        }
+        .Ssdp(rec) => {
+            let d = a.entry(rec.ip)
+            d.apply_ssdp(rec, now)
+            a.devices.insert(rec.ip, d)
+        }
+        .SsdpDesc(desc) => {
+            let d = a.entry(desc.ip)
+            d.apply_ssdp_description(desc)
+            a.devices.insert(desc.ip, d)
+        }
+        .NetBios(rec) => {
+            let d = a.entry(rec.ip)
+            d.apply_netbios(rec, now)
+            a.devices.insert(rec.ip, d)
+            a.refresh(rec.ip)
+        }
+        .Ubiquiti(rec) => {
+            let d = a.entry(rec.ip)
+            d.apply_ubnt(rec, now)
+            a.devices.insert(rec.ip, d)
+            a.refresh(rec.ip)
+        }
+        // Late answers for a row that's since been pruned shouldn't bring it back.
+        .Banner { ip, banner } => {
+            if a.devices.lookup(ip) is .Some(d) {
+                d.apply_banner(banner)
+                a.devices.insert(ip, d)
+            }
+        }
+        .ReverseDns { ip, name } => {
+            if a.devices.lookup(ip) is .Some(d) {
+                d.rdns = .Some(name.clone())
+                a.devices.insert(ip, d)
+            }
+        }
+        .SweepProgress { done, total } => {
+            a.status.sweep_done = done
+            a.status.sweep_total = total
+            a.status.sweep_seen = true
+            return false
+        }
+        .TaskStarted(task) => {
+            a.status.running = a.status.running | task_bit(task)
+            a.status.next_at_ms = .None
+            return false
+        }
+        .TaskFinished(task) => {
+            a.status.running = a.status.running & (task_bit(task) ^ 0xff)
+            return false
+        }
+        .CycleFinished(next_in) => {
+            a.status.cycles += 1
+            a.status.next_at_ms = .Some(now + next_in)
+            // Count the wait before the next cycle too.
+            if a.status.cycle_started_ms is .Some(started) { a.status.last_cycle_ms = now - started + next_in }
+            a.status.cycle_started_ms = .Some(now + next_in)
+            return false
+        }
+        .Error(message) => {
+            a.show_toast(message)
+            return false
+        }
+    }
+    true
+}
+
+/// Rows left behind when a device moves to a new address (e.g. a phone that
+/// rejoins Wi-Fi and gets a new DHCP lease): other IPs with the same MAC
+/// that have already gone stale. Live ones are kept, since a router can
+/// legitimately answer for several addresses.
+pub fn superseded(devices: Map<u32, Device>, ip: u32, mac: Mac, now: u64, stale_after: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in devices.keys_view() {
+        let .Some(d) = devices.get_view(k) else { continue }
+        if d.ip != ip && d.mac == .Some(mac) && !d.is_self && !d.is_gateway && now - d.last_seen > stale_after { out.push(d.ip) }
+    }
+    out
+}
+
+/// A device's value for the current sort column. Missing values sort last.
+priv struct SortValue {
+    missing: bool
+    text: str
+    num: u64
+    ip: u32
+}
+
+priv fn kind_rank(k: Kind) -> u64 {
+    match k {
+        .Router => 0,
+        .Network => 1,
+        .Computer => 2,
+        .Phone => 3,
+        .Tablet => 4,
+        .Mobile => 5,
+        .Watch => 6,
+        .Tv => 7,
+        .Speaker => 8,
+        .Console => 9,
+        .Printer => 10,
+        .Camera => 11,
+        .Storage => 12,
+        .SmartHome => 13,
+    }
+}
+
+priv fn sort_value(key: SortKey, d: Device) -> SortValue {
+    match key {
+        .Ip => SortValue { missing: false, text: "", num: d.ip.to_u64(), ip: d.ip },
+        .Name => {
+            let n = d.display_name()
+            SortValue { missing: n.is_none(), text: std.text.lower(n ?? ""), num: 0, ip: d.ip }
+        }
+        .Manufacturer => {
+            let m = d.manufacturer()
+            SortValue { missing: m.is_none(), text: std.text.lower(m ?? ""), num: 0, ip: d.ip }
+        }
+        .Type => {
+            let k = classify(d)
+            SortValue { missing: k.is_none(), text: "", num: if k is .Some(x) { kind_rank(x) } else { 0 }, ip: d.ip }
+        }
+        // Most recent first.
+        .LastSeen => SortValue { missing: false, text: "", num: std.u64.MAX - d.last_seen, ip: d.ip },
+    }
+}
+
+priv fn cmp_values(a: SortValue, b: SortValue, desc: bool) -> Ordering {
+    let ord = match a.missing.cmp(b.missing) {
+        .Equal => match a.text.cmp(b.text) {
+            .Equal => a.num.cmp(b.num),
+            o => o,
+        },
+        o => o,
+    }
+    let ord2 = if desc { ord.reverse() } else { ord }
+    match ord2 {
+        .Equal => a.ip.cmp(b.ip),
+        o => o,
+    }
+}
+
+pub fn matches_filter(d: Device, needle: str) -> bool {
+    let fields: Vec<str> = [ip_text(d.ip)]
+    let opts: Vec<Option<str>> = [
+        d.display_name(),
+        if d.mac is .Some(m) { .Some(m.text()) } else { .None },
+        d.manufacturer(),
+        d.model(),
+        d.mdns_host.clone(),
+        d.rdns.clone(),
+        d.netbios_name.clone(),
+        d.web_label(),
+        if classify(d) is .Some(k) { .Some(k.label()) } else { .None },
+        if d.http is .Some(h) { h.server.clone() } else { .None },
+        d.ssh_banner.clone(),
+    ]
+    for o in opts { if o is .Some(s) { fields.push(s.clone()) } }
+    for f in fields { if std.text.lower(f).contains(needle) { return true } }
+    false
+}
+
+/// Recompute the filtered, sorted view, keeping the selection on the same device.
+pub fn App.rebuild_view(mut a: App) {
+    let needle = std.text.lower(a.filter)
+    // Work out each device's sort value once, not on every comparison:
+    // classifying a device's type builds strings.
+    let vals: Vec<SortValue> = []
+    for k in a.devices.keys_view() {
+        let .Some(d) = a.devices.get_view(k) else { continue }
+        if needle.is_empty() || matches_filter(d, needle) { vals.push(sort_value(a.sort, d)) }
+    }
+    let desc = a.sort_desc
+    vals.sort_by { x, y => cmp_values(x, y, desc) }
+    let view: Vec<u32> = []
+    for v in vals { view.push(v.ip) }
+    a.view = view
+    let idx: Option<u64> = .None
+    if a.pinned is .Some(p) {
+        for i in 0..a.view.len() { if a.view[i] == p { idx = .Some(i) } }
+    }
+    if idx.is_none() && !a.view.is_empty() {
+        let cur = a.selected ?? 0
+        idx = .Some(if cur < a.view.len() { cur } else { a.view.len() - 1 })
+    }
+    a.selected = idx
+}
+
+priv fn App.move_selection(mut a: App, delta: i64) {
+    let cur = (a.selected ?? 0).to_i64()
+    let next = cur + delta
+    a.select(if next < 0 { 0 } else { next.to_u64() })
+}
+
+/// Select row `idx` (clamped to the list) and pin that device.
+priv fn App.select(mut a: App, idx: u64) {
+    if a.view.is_empty() { return }
+    let last = a.view.len() - 1
+    let i = if idx > last { last } else { idx }
+    a.selected = .Some(i)
+    a.pinned = .Some(a.view[i])
+}
+
+/// Keep the selected row within `rows` visible rows.
+pub fn App.scroll_into_view(mut a: App, rows: u64) {
+    let .Some(i) = a.selected else {
+        a.offset = 0
+        return
+    }
+    if rows == 0 { return }
+    if i < a.offset { a.offset = i }
+    if i >= a.offset + rows { a.offset = i + 1 - rows }
+    if a.view.len() <= rows { a.offset = 0 }
+}
+
+priv fn is_text_key(code: u32, mods: u8) -> bool {
+    code >= 32 && code != 127 && code < 0x110000 && mods & (terminal.MOD_CTRL | terminal.MOD_ALT) == 0 && !(code >= 0xe000 && code <= 0xf8ff)
+}
+
+priv fn push_code(mut s: str, code: u32) {
+    if code < 0x110000 && !(code >= 0xd800 && code <= 0xdfff) { s.push_scalar(code) }
+}
+
+/// Handle one key press.
+pub fn App.on_key(mut a: App, code: u32, mods: u8) -> Effect needs { std.sys.Fs, std.sys.Process } {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    if ctrl && (code == 'c' || code == 'C') { return .Quit }
+    let mode = a.mode.clone()
+    match mode {
+        .Normal => return a.on_normal_key(code, mods),
+        .Help => a.mode = .Normal,
+        .Filter => {
+            if code == terminal.KEY_ESCAPE {
+                a.filter = ""
+                a.mode = .Normal
+                a.rebuild_view()
+            } else if code == terminal.KEY_ENTER || code == terminal.KEY_DOWN || code == terminal.KEY_UP {
+                a.mode = .Normal
+            } else if code == terminal.KEY_BACKSPACE {
+                a.filter = drop_last_char(a.filter)
+                a.rebuild_view()
+            } else if is_text_key(code, mods) {
+                push_code(mut a.filter, code)
+                a.rebuild_view()
+            }
+        }
+        .Alias { mac, ip, input } => {
+            if code == terminal.KEY_ESCAPE {
+                a.mode = .Normal
+            } else if code == terminal.KEY_BACKSPACE {
+                a.mode = .Alias { mac, ip, input: drop_last_char(input) }
+            } else if code == terminal.KEY_ENTER {
+                let text = input.clone()
+                a.mode = .Normal
+                a.save_alias(mac, ip, text)
+            } else if is_text_key(code, mods) {
+                let next = input.clone()
+                push_code(mut next, code)
+                a.mode = .Alias { mac, ip, input: next }
+            }
+        }
+        .Interfaces { cursor } => {
+            if code == terminal.KEY_ESCAPE || code == 'q' {
+                a.mode = .Normal
+            } else if code == terminal.KEY_DOWN || code == 'j' {
+                a.mode = .Interfaces { cursor: if cursor + 1 < a.ifaces.len() { cursor + 1 } else { cursor } }
+            } else if code == terminal.KEY_UP || code == 'k' {
+                a.mode = .Interfaces { cursor: if cursor > 0 { cursor - 1 } else { 0 } }
+            } else if code == terminal.KEY_ENTER {
+                a.mode = .Normal
+                a.switch_iface(cursor)
+                return .Restart
+            }
+        }
+    }
+    .None
+}
+
+pub fn drop_last_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let end = s.floor_char_boundary(s.len() - 1)
+    s[0..end].clone()
+}
+
+priv fn App.on_normal_key(mut a: App, code: u32, mods: u8) -> Effect {
+    let page: i64 = 10
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    if code == 'q' { return .Quit }
+    if code == terminal.KEY_ESCAPE {
+        if !a.filter.is_empty() {
+            a.filter = ""
+            a.rebuild_view()
+        } else if a.details {
+            a.details = false
+        }
+    } else if ctrl && code == 'd' {
+        a.move_selection(page)
+    } else if ctrl && code == 'u' {
+        a.move_selection(-page)
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        a.move_selection(1)
+    } else if code == terminal.KEY_UP || code == 'k' {
+        a.move_selection(-1)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        a.move_selection(page)
+    } else if code == terminal.KEY_PAGE_UP {
+        a.move_selection(-page)
+    } else if code == terminal.KEY_HOME || code == 'g' {
+        a.select(0)
+    } else if code == terminal.KEY_END || code == 'G' {
+        a.select(std.u64.MAX)
+    } else if code == terminal.KEY_ENTER || code == ' ' {
+        a.details = !a.details
+    } else if code == '/' {
+        a.mode = .Filter
+    } else if code == 's' {
+        a.sort = a.sort.next()
+        a.sort_desc = false
+        a.rebuild_view()
+        a.show_toast("Sorted by ${a.sort.label()}")
+    } else if code == 'S' {
+        a.sort_desc = !a.sort_desc
+        a.rebuild_view()
+    } else if code == 'r' {
+        a.begin_scan()
+        a.show_toast("Rescanning…")
+        return .Restart
+    } else if code == 'i' {
+        a.mode = .Interfaces { cursor: a.iface }
+    } else if code == 'a' {
+        if a.selected_device() is .Some(d) {
+            if d.mac is .Some(m) {
+                a.mode = .Alias { mac: m, ip: d.ip, input: d.alias.clone() ?? "" }
+            } else {
+                a.show_toast("Can't alias a device without a known MAC address")
+            }
+        }
+    } else if code == 'y' {
+        if a.selected_device() is .Some(d) { a.copy_text(ip_text(d.ip)) }
+    } else if code == 'Y' {
+        if a.selected_device() is .Some(d) {
+            if d.mac is .Some(m) { a.copy_text(m.text()) }
+        }
+    } else if code == '?' {
+        a.mode = .Help
+    }
+    .None
+}
+
+priv fn App.save_alias(mut a: App, mac: Mac, ip: u32, input: str) needs { std.sys.Fs, std.sys.Process } {
+    let saved = try a.aliases.set(mac, input)
+    if saved is .Err(e) {
+        a.show_toast("Couldn't save alias: ${std.text.show(e)}")
+    } else {
+        a.show_toast(if input.trim().is_empty() { "Alias cleared" } else { "Alias saved" })
+    }
+    // A MAC can appear at several IPs (e.g. a router); update them all.
+    let ips: Vec<u32> = [ip]
+    for k in a.devices.keys_view() {
+        if a.devices.get_view(k) is .Some(d) { if d.mac == .Some(mac) { ips.push(k) } }
+    }
+    for other in ips { a.refresh(other) }
+    a.rebuild_view()
+}
+
+/// Copy to the system clipboard via the OSC 52 terminal escape, which works
+/// locally and over SSH in most modern terminals. The event loop writes it.
+priv fn App.copy_text(mut a: App, text: str) {
+    a.clipboard = .Some("\u{1b}]52;c;${base64(std.bytes.of_str(text))}\u{7}")
+    a.show_toast("Copied $text")
+}
+
+pub fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+/// "5s", "3m", "2h".
+pub fn ago(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m" } else { "${s / 3600}h" }
+}

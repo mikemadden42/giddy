@@ -1,0 +1,77 @@
+namespace giddy
+
+// User-assigned device names, keyed by MAC and persisted to
+// `$XDG_CONFIG_HOME/giddy/aliases` (one `mac<TAB>alias` per line).
+
+pub struct Aliases {
+    /// Where to save; `None` when no config directory could be found.
+    pub path: Option<str>
+    pub map: Map<u64, str>
+}
+
+pub fn alias_config_path() -> Option<str> needs { std.sys.Env } {
+    let base = ""
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) {
+        if x.starts_with("/") { base = x }
+    }
+    if base.is_empty() {
+        if std.sys.Env.var_non_empty("HOME") is .Some(h) { base = std.path.join(h, ".config") }
+    }
+    if base.is_empty() { return .None }
+    .Some(std.path.join(std.path.join(base, "giddy"), "aliases"))
+}
+
+pub fn Aliases.parse(path: Option<str>, text: str) -> Aliases {
+    let map: Map<u64, str> = Map.new()
+    for line in text.lines() {
+        let .Ok(p) = try line.split_once("\t") else { continue }
+        let .Some(mac) = Mac.parse(p.before.trim()) else { continue }
+        let alias = p.after.trim()
+        if !alias.is_empty() { map.insert(mac.bits, alias) }
+    }
+    Aliases { path: path.clone(), map }
+}
+
+pub fn Aliases.load() -> Aliases needs { std.sys.Env, std.sys.Fs } {
+    let path = alias_config_path()
+    let text = if path is .Some(p) { std.sys.Fs.read_text(p) ?? "" } else { "" }
+    Aliases.parse(path, text)
+}
+
+pub fn Aliases.get(a: Aliases, mac: Mac) -> Option<str> { a.map.lookup(mac.bits) }
+
+/// Set (or clear, when empty) an alias and save.
+pub fn Aliases.set(mut a: Aliases, mac: Mac, alias: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let t = alias.trim()
+    if t.is_empty() {
+        let _ = a.map.remove(mac.bits)
+    } else {
+        a.map.insert(mac.bits, t.replace("\t", " ").replace("\n", " "))
+    }
+    a.save()?
+}
+
+pub fn Aliases.text(a: Aliases) -> str {
+    let keys = a.map.keys_view().to_vec()
+    keys.sort()
+    let out = ""
+    for k in keys {
+        out.push(Mac { bits: k }.text())
+        out.push("\t")
+        out.push(a.map.lookup(k) ?? "")
+        out.push("\n")
+    }
+    out
+}
+
+priv fn Aliases.save(a: Aliases) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(path) = a.path else { return }
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    // Write a temporary file and rename it over the old one, so a crash or
+    // full disk mid-save can't leave the aliases file empty or cut off.
+    let dir = std.path.parent(path) ?? "."
+    let tmp = std.path.join(dir, "aliases.${std.sys.Process.pid()}.tmp")
+    errdefer { let _ = try std.sys.Fs.remove(tmp) }
+    std.sys.write_text(tmp, a.text())?
+    std.sys.Fs.rename(tmp, path)?
+}

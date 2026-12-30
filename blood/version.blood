@@ -1,0 +1,4 @@
+namespace giddy
+
+/// Kept in step with `package.blood` and the Rust crate.
+pub const GIDDY_VERSION: str = "0.4.2"

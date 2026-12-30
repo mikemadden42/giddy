@@ -1,0 +1,255 @@
+namespace giddy
+
+// Local IPv4 interface discovery.
+
+/// Never sweep more than this many addresses by default; larger networks
+/// are narrowed to the block around our own address unless `--sweep` asks
+/// for more.
+pub const MAX_SWEEP_PREFIX: u8 = 22
+/// The largest range `--sweep` accepts (65,534 hosts).
+pub const MIN_SWEEP_PREFIX: u8 = 16
+
+/// An IPv4 range like `172.16.0.0/16`. Host bits are cleared on parsing.
+@derive(Copy, Eq)
+pub struct Cidr {
+    pub net: u32
+    pub prefix: u8
+}
+
+pub struct CidrError { pub message: str }
+
+pub fn Cidr.parse(s: str) -> Cidr fails { CidrError } {
+    let .Ok(p) = try s.split_once("/") else { fail CidrError { message: "expected an address range like 172.16.0.0/16" } }
+    let .Some(ip) = ip_parse(p.before) else { fail CidrError { message: "${std.text.fmt_quoted(p.before)} is not an IPv4 address" } }
+    let prefix = std.num.parse_u64(p.after) catch { _ => fail CidrError { message: "${std.text.fmt_quoted(p.after)} is not a prefix length" } }
+    if prefix < MIN_SWEEP_PREFIX.to_u64() || prefix > 30 {
+        fail CidrError { message: "prefix must be /$MIN_SWEEP_PREFIX to /30 (at most 65,534 hosts)" }
+    }
+    let pre = prefix.to_u8()
+    Cidr { net: ip & mask_for(pre), prefix: pre }
+}
+
+pub fn Cidr.text(c: Cidr) -> str { "${ip_text(c.net)}/${c.prefix}" }
+
+pub struct Iface {
+    pub name: str
+    pub ip: u32
+    pub prefix: u8
+    pub mac: Option<Mac>
+    pub gateway: Option<u32>
+}
+
+pub fn Iface.mask(i: Iface) -> u32 { mask_for(i.prefix) }
+
+/// The subnet's directed broadcast address.
+pub fn Iface.broadcast(i: Iface) -> u32 { i.ip | (i.mask() ^ std.u32.MAX) }
+
+pub fn Iface.contains(i: Iface, ip: u32) -> bool { ip & i.mask() == i.ip & i.mask() }
+
+pub fn Iface.cidr(i: Iface) -> str { "${ip_text(i.ip)}/${i.prefix}" }
+
+/// The prefix actually swept (capped at `MAX_SWEEP_PREFIX`).
+pub fn Iface.sweep_prefix(i: Iface) -> u8 { if i.prefix > MAX_SWEEP_PREFIX { i.prefix } else { MAX_SWEEP_PREFIX } }
+
+/// Host addresses to probe, excluding network, broadcast and ourselves.
+pub fn Iface.sweep_targets(i: Iface) -> Vec<u32> {
+    let prefix = i.sweep_prefix()
+    i.targets_in(Cidr { net: i.ip & mask_for(prefix), prefix })
+}
+
+/// True if all of `range` is on this interface's subnet. Only on-link
+/// addresses trigger ARP, so only those are worth sweeping.
+pub fn Iface.covers(i: Iface, range: Cidr) -> bool { range.prefix >= i.prefix && i.contains(range.net) }
+
+/// Host addresses in `range`, excluding its network and broadcast addresses
+/// and ourselves.
+pub fn Iface.targets_in(i: Iface, range: Cidr) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if range.prefix >= 31 { return out }
+    let net = range.net & mask_for(range.prefix)
+    let bcast = net | (mask_for(range.prefix) ^ std.u32.MAX)
+    for a in (net + 1)..bcast {
+        if a != i.ip { out.push(a) }
+    }
+    out
+}
+
+/// All usable IPv4 interfaces (non-loopback, with a real subnet), sorted by
+/// name then address.
+pub fn list_ifaces() -> Vec<Iface> needs { std.sys.Process, std.sys.Fs } {
+    let found: Vec<Iface> = if std.os.target() is .Linux {
+        let text = run_text("ip", ["-o", "-4", "addr", "show"])
+        parse_ip_addr(text)
+    } else {
+        parse_ifconfig(run_text("ifconfig", []))
+    }
+    let out: Vec<Iface> = []
+    for f in found {
+        if f.prefix >= 31 || ip_is_link_local(f.ip) || f.ip >> 24 == 127 { continue }
+        let dup = false
+        for o in out { if o.name == f.name && o.ip == f.ip { dup = true } }
+        if dup { continue }
+        let mac = if std.os.target() is .Linux { linux_mac(f.name) } else { f.mac }
+        let gateway = default_gateway(f.name)
+        out.push(Iface { name: f.name.clone(), ip: f.ip, prefix: f.prefix, mac, gateway })
+    }
+    out.sort_by { a, b =>
+        match a.name.cmp(b.name) {
+            .Equal => a.ip.cmp(b.ip),
+            o => o,
+        }
+    }
+    out
+}
+
+/// Stdout of a command, or "" if it couldn't run.
+pub fn run_text(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    out.stdout
+}
+
+priv fn prefix_of_mask(mask: u32) -> u8 {
+    let n: u8 = 0
+    let m = mask
+    while m & 0x80000000 != 0 {
+        n += 1
+        m = m << 1
+    }
+    n
+}
+
+/// `ifconfig` output (macOS and the BSDs): blocks start at an unindented
+/// `name: flags=…<…LOOPBACK…>` line, with `ether` and `inet` lines inside.
+/// macOS can report `02:00:00:00:00:00` in place of the real address, so
+/// that counts as no MAC.
+pub fn parse_ifconfig(text: str) -> Vec<Iface> {
+    let out: Vec<Iface> = []
+    let name = ""
+    let loopback = false
+    let mac: Option<Mac> = .None
+    let pending: Vec<(u32, u8)> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let first = line.byte(0)
+        if first != ' ' && first != '\t' {
+            emit_ifconfig(mut out, name, loopback, mac, pending)
+            pending = []
+            mac = .None
+            name = (line.split_once(":") ?? std.text.Pair { before: "", after: "" }).before
+            loopback = line.contains("LOOPBACK")
+            continue
+        }
+        let words = line.split_whitespace()
+        if words.len() >= 2 && words[0] == "ether" {
+            if Mac.parse(words[1]) is .Some(m) {
+                if m.bits != 0x020000000000 { mac = .Some(m) }
+            }
+        }
+        if words.len() >= 4 && words[0] == "inet" && words[2] == "netmask" {
+            if ip_parse(words[1]) is .Some(ip) {
+                let hex = (words[3].strip_prefix("0x") ?? words[3].clone())
+                let bits = std.text.from_hex(hex) ?? []
+                if bits.len() == 4 {
+                    let m: u32 = (bits[0].to_u32() << 24) | (bits[1].to_u32() << 16) | (bits[2].to_u32() << 8) | bits[3].to_u32()
+                    pending.push((ip, prefix_of_mask(m)))
+                }
+            }
+        }
+    }
+    emit_ifconfig(mut out, name, loopback, mac, pending)
+    out
+}
+
+priv fn emit_ifconfig(mut out: Vec<Iface>, name: str, loopback: bool, mac: Option<Mac>, pending: Vec<(u32, u8)>) {
+    if loopback || name.is_empty() { return }
+    for p in pending {
+        out.push(Iface { name: name.clone(), ip: p.0, prefix: p.1, mac, gateway: .None })
+    }
+}
+
+/// `ip -o -4 addr show` (Linux): `2: eth0    inet 10.0.0.5/24 brd … scope global eth0`.
+pub fn parse_ip_addr(text: str) -> Vec<Iface> {
+    let out: Vec<Iface> = []
+    for line in text.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 4 || words[2] != "inet" { continue }
+        let .Ok(p) = try words[3].split_once("/") else { continue }
+        let .Some(ip) = ip_parse(p.before) else { continue }
+        let prefix = std.num.parse_u64(p.after) ?? 32
+        if prefix > 32 { continue }
+        let name = words[1].clone()
+        // Aliases print as `eth0:1`; the device is `eth0`.
+        if (try name.split_once(":")) is .Ok(q) { name = q.before }
+        if name == "lo" { continue }
+        out.push(Iface { name, ip, prefix: prefix.to_u8(), mac: .None, gateway: .None })
+    }
+    out
+}
+
+priv fn linux_mac(name: str) -> Option<Mac> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/sys/class/net/$name/address") catch { _ => return .None }
+    let .Some(m) = Mac.parse(text.trim()) else { return .None }
+    if m.is_zero() { .None } else { .Some(m) }
+}
+
+/// The default gateway, if the default route leaves through `name`.
+pub fn default_gateway(name: str) -> Option<u32> needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        let text = std.sys.Fs.read_text("/proc/net/route") catch { _ => return .None }
+        parse_proc_route(text, name)
+    } else {
+        parse_route_get(run_text("route", ["-n", "get", "default"]), name)
+    }
+}
+
+/// `route -n get default` prints `gateway: x.x.x.x` and `interface: en0`.
+pub fn parse_route_get(text: str, name: str) -> Option<u32> {
+    let iface = ""
+    let gw = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if (try t.strip_prefix("interface:")) is .Ok(v) { iface = v.trim() }
+        if (try t.strip_prefix("gateway:")) is .Ok(v) { gw = v.trim() }
+    }
+    if iface != name { return .None }
+    ip_parse(gw)
+}
+
+/// `/proc/net/route`: Iface Destination Gateway Flags … (addresses are
+/// little-endian hex).
+pub fn parse_proc_route(text: str, name: str) -> Option<u32> {
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let cols = lines[i].split_whitespace()
+        if cols.len() < 3 || cols[0] != name || cols[1] != "00000000" { continue }
+        let b = std.text.from_hex(cols[2]) ?? []
+        if b.len() != 4 { continue }
+        let gw = ip_from_octets(b[3], b[2], b[1], b[0])
+        if gw != 0 { return .Some(gw) }
+    }
+    .None
+}
+
+/// Index of the interface carrying the default route, found by asking the
+/// kernel which source address it would use (no packets are sent).
+pub fn default_index(ifaces: Vec<Iface>) -> Option<u64> needs { std.os.Libc } {
+    let local = route_source(ip_from_octets(192, 0, 2, 1)) catch { _ => return .None }
+    for i in 0..ifaces.len() { if ifaces[i].ip == local { return .Some(i) } }
+    .None
+}
+
+/// The source address the kernel would pick to reach `dst`.
+priv fn route_source(dst: u32) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = std.os.socket_of(std.os.SOCK_DGRAM)?
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    std.os.connect_fd(fd, std.sys.SocketAddr.v4(ip_to_std(dst), 9))?
+    let sa = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 16 }
+    std.os.Libc.getsockname(raw, mut sa, mut len)?
+    // `addr` holds the address bytes in network order.
+    let a = sa.addr
+    ip_from_octets((a & 0xff).to_u8(), ((a >> 8) & 0xff).to_u8(), ((a >> 16) & 0xff).to_u8(), (a >> 24).to_u8())
+}

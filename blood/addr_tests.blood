@@ -1,0 +1,20 @@
+namespace giddy
+
+test "parse and print MACs" {
+    let m = Mac.parse("3c:37:86:00:00:01") ?? Mac { bits: 0 }
+    assert m.text() == "3c:37:86:00:00:01"
+    let z = Mac.parse("0:1b:2:3:4:5") ?? Mac { bits: 0 }
+    assert z.text() == "00:1b:02:03:04:05"
+    assert Mac.parse("3c:37:86:00:00").is_none()
+    assert Mac.parse("3c:37:86:00:00:01:00").is_none()
+    assert Mac.parse("3c-37-86-00-00-01").is_some()
+    assert (Mac.parse("02:00:00:00:00:01") ?? Mac { bits: 0 }).is_local()
+}
+
+test "IPv4 text round trip" {
+    assert ip_text(ip_from_octets(10, 0, 0, 72)) == "10.0.0.72"
+    assert ip_parse("172.16.143.34") == .Some(ip_from_octets(172, 16, 143, 34))
+    assert ip_parse("10.0.0").is_none()
+    assert ip_parse("10.0.0.256").is_none()
+    assert ip_parse("10.0..1").is_none()
+}

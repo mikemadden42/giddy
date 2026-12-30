@@ -1,0 +1,272 @@
+namespace giddy
+
+// Machine- and human-readable output for `--once`.
+
+@derive(Copy, Eq)
+pub enum Format {
+    /// Aligned columns for reading in a terminal
+    Table,
+    /// A JSON document with every detail giddy collected
+    Json,
+    /// One row per device, RFC 4180 quoting
+    Csv,
+}
+
+pub fn Format.parse(s: str) -> Option<Format> {
+    match s {
+        "table" => .Some(.Table),
+        "json" => .Some(.Json),
+        "csv" => .Some(.Csv),
+        _ => .None,
+    }
+}
+
+pub fn render(format: Format, iface: Iface, devices: Vec<Device>, scanned_at: u64) -> str {
+    match format {
+        .Table => render_table(devices),
+        .Json => render_json(iface, devices, scanned_at),
+        .Csv => render_csv(devices),
+    }
+}
+
+/// The first `n` characters of `s`.
+pub fn take_chars(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { break }
+        out.push_char(c)
+        i += 1
+    }
+    out
+}
+
+priv fn pad(mut out: str, s: str, width: u64) {
+    out.push(s)
+    let n = s.char_count()
+    if n < width { out.push(" ".repeat(width - n)) }
+}
+
+pub fn render_table(devices: Vec<Device>) -> str {
+    let out = ""
+    pad(mut out, "IP", 15)
+    out.push("  ")
+    pad(mut out, "TYPE", 10)
+    out.push("  ")
+    pad(mut out, "NAME", 32)
+    out.push("  ")
+    pad(mut out, "MAC", 17)
+    out.push("  MANUFACTURER\n")
+    for d in devices {
+        let name = take_chars(d.display_name() ?? "-", 32)
+        let mac = if d.mac is .Some(m) { m.text() } else { "-" }
+        let local = if d.mac is .Some(m) { m.is_local() } else { false }
+        let vendor = d.manufacturer() ?? (if local { "(private)" } else { "" })
+        let kind = if classify(d) is .Some(k) { k.label() } else { "-" }
+        pad(mut out, ip_text(d.ip), 15)
+        out.push("  ")
+        pad(mut out, kind, 10)
+        out.push("  ")
+        pad(mut out, name, 32)
+        out.push("  ")
+        pad(mut out, mac, 17)
+        out.push("  ")
+        out.push(vendor)
+        out.push("\n")
+    }
+    out
+}
+
+// --- JSON -----------------------------------------------------------------
+
+/// A small JSON object writer; keys come out in the order written.
+priv struct Obj {
+    buf: std.bytes.Bytes
+    first: bool
+}
+
+priv fn obj_new() -> Obj {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    Obj { buf: b, first: true }
+}
+
+priv fn obj_key(mut o: Obj, k: str) {
+    if !o.first { o.buf.push_str(",") }
+    o.first = false
+    std.json.push_str(mut o.buf, k)
+    o.buf.push_str(":")
+}
+
+priv fn obj_str(mut o: Obj, k: str, v: str) {
+    obj_key(mut o, k)
+    std.json.push_str(mut o.buf, v)
+}
+
+priv fn obj_opt(mut o: Obj, k: str, v: Option<str>) {
+    obj_key(mut o, k)
+    if v is .Some(s) { std.json.push_str(mut o.buf, s) } else { o.buf.push_str("null") }
+}
+
+priv fn obj_bool(mut o: Obj, k: str, v: bool) {
+    obj_key(mut o, k)
+    o.buf.push_str(if v { "true" } else { "false" })
+}
+
+priv fn obj_raw(mut o: Obj, k: str, raw: str) {
+    obj_key(mut o, k)
+    o.buf.push_str(raw)
+}
+
+priv fn obj_end(move o: Obj) -> str {
+    let b = o.buf
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+priv fn json_str_array(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 { b.push_str(",") }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+priv fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// Every key is always present (`null` or `[]` when unknown) so consumers
+/// can rely on a fixed shape.
+pub fn device_json(d: Device) -> str {
+    let o = obj_new()
+    obj_str(mut o, "ip", ip_text(d.ip))
+    obj_opt(mut o, "mac", if d.mac is .Some(m) { .Some(m.text()) } else { .None })
+    obj_bool(mut o, "randomized_mac", if d.mac is .Some(m) { m.is_local() } else { false })
+    obj_opt(mut o, "name", d.display_name())
+    obj_opt(mut o, "alias", d.alias.clone())
+    obj_opt(mut o, "type", if classify(d) is .Some(k) { .Some(k.label()) } else { .None })
+    obj_opt(mut o, "manufacturer", d.manufacturer())
+    obj_opt(mut o, "model", d.model())
+    obj_opt(mut o, "mdns_host", d.mdns_host.clone())
+    obj_opt(mut o, "dns_name", d.rdns.clone())
+    obj_opt(mut o, "netbios_name", d.netbios_name.clone())
+    obj_opt(mut o, "workgroup", d.workgroup.clone())
+    obj_bool(mut o, "gateway", d.is_gateway)
+    obj_bool(mut o, "this_device", d.is_self)
+    let ports: Vec<str> = []
+    for p in d.ports_sorted() { ports.push("$p") }
+    obj_raw(mut o, "open_ports", json_list(ports))
+    obj_raw(mut o, "seen_via", json_str_array(source_names(d.sources)))
+    let services: Vec<str> = []
+    for t in d.service_types() {
+        let s = obj_new()
+        obj_str(mut s, "type", t)
+        obj_str(mut s, "label", describe_service(t))
+        obj_str(mut s, "instance", d.services.lookup(t) ?? "")
+        services.push(obj_end(move s))
+    }
+    obj_raw(mut o, "services", json_list(services))
+    if d.ssdp is .Some(info) {
+        let u = obj_new()
+        obj_opt(mut u, "friendly_name", info.friendly_name.clone())
+        obj_opt(mut u, "manufacturer", info.manufacturer.clone())
+        obj_opt(mut u, "model", info.model.clone())
+        obj_opt(mut u, "server", info.server.clone())
+        obj_opt(mut u, "location", info.location.clone())
+        obj_raw(mut u, "device_types", json_str_array(d.ssdp_types_sorted()))
+        obj_raw(mut o, "upnp", obj_end(move u))
+    } else {
+        obj_raw(mut o, "upnp", "null")
+    }
+    if d.http is .Some(h) {
+        let w = obj_new()
+        obj_opt(mut w, "server", h.server.clone())
+        obj_opt(mut w, "realm", h.realm.clone())
+        obj_opt(mut w, "title", h.title.clone())
+        obj_raw(mut o, "web", obj_end(move w))
+    } else {
+        obj_raw(mut o, "web", "null")
+    }
+    obj_opt(mut o, "ssh", d.ssh_banner.clone())
+    if d.ubnt is .Some(ub) {
+        let w = obj_new()
+        obj_opt(mut w, "hostname", ub.hostname.clone())
+        obj_opt(mut w, "model", ub.model.clone())
+        obj_opt(mut w, "firmware", ub.firmware.clone())
+        obj_raw(mut o, "ubiquiti", obj_end(move w))
+    } else {
+        obj_raw(mut o, "ubiquiti", "null")
+    }
+    obj_end(move o)
+}
+
+pub fn render_json(iface: Iface, devices: Vec<Device>, scanned_at: u64) -> str {
+    let o = obj_new()
+    obj_str(mut o, "giddy_version", GIDDY_VERSION)
+    obj_raw(mut o, "scanned_at", "$scanned_at")
+    obj_str(mut o, "interface", iface.name)
+    obj_str(mut o, "network", iface.cidr())
+    let devs: Vec<str> = []
+    for d in devices { devs.push(device_json(d)) }
+    obj_raw(mut o, "devices", json_list(devs))
+    let raw = obj_end(move o)
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+// --- CSV ------------------------------------------------------------------
+
+pub fn render_csv(devices: Vec<Device>) -> str {
+    let out = ""
+    csv_row(mut out, ["ip", "type", "name", "mac", "randomized_mac", "manufacturer", "model", "mdns_host", "dns_name", "netbios_name", "open_ports", "seen_via", "gateway", "this_device"])
+    for d in devices {
+        let ports: Vec<str> = []
+        for p in d.ports_sorted() { ports.push("$p") }
+        let local = if d.mac is .Some(m) { m.is_local() } else { false }
+        csv_row(mut out, [
+            ip_text(d.ip),
+            kind_label(d),
+            d.display_name() ?? "",
+            if d.mac is .Some(m) { m.text() } else { "" },
+            if local { "true" } else { "false" },
+            d.manufacturer() ?? "",
+            d.model() ?? "",
+            d.mdns_host.clone() ?? "",
+            d.rdns.clone() ?? "",
+            d.netbios_name.clone() ?? "",
+            std.text.join(ports, ";"),
+            std.text.join(source_names(d.sources), ";"),
+            if d.is_gateway { "true" } else { "false" },
+            if d.is_self { "true" } else { "false" },
+        ])
+    }
+    out
+}
+
+priv fn csv_row(mut out: str, fields: Vec<str>) {
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(csv_field(fields[i]))
+    }
+    // RFC 4180 specifies CRLF line endings.
+    out.push("\r\n")
+}
+
+/// Quote a field if it contains a comma, quote or line break; double inner
+/// quotes. A field that a spreadsheet would read as a formula (starting with
+/// `=`, `+`, `-`, `@`, tab or CR) gets a leading `'` so it stays text;
+/// device names come from the network and can't be trusted.
+pub fn csv_field(s: str) -> str {
+    let v = s.clone()
+    if !s.is_empty() {
+        let b = s.byte(0)
+        if b == '=' || b == '+' || b == '-' || b == '@' || b == '\t' || b == '\r' { v = "'$s" }
+    }
+    if v.contains(",") || v.contains("\"") || v.contains("\n") || v.contains("\r") {
+        let q = v.replace("\"", "\"\"")
+        return "\"$q\""
+    }
+    v
+}

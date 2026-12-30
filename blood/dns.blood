@@ -1,0 +1,214 @@
+namespace giddy
+
+// Just enough DNS wire format for mDNS discovery.
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_TXT: u16 = 16
+pub const TYPE_SRV: u16 = 33
+pub const TYPE_ANY: u16 = 255
+
+/// Smallest possible resource record: a one-byte (root) name plus type,
+/// class, TTL and data length.
+priv const MIN_RECORD: u64 = 11
+
+/// A domain name as its raw labels (instance names may contain dots or
+/// arbitrary UTF-8, so we never round-trip through presentation format).
+@derive(Eq)
+pub struct Name {
+    pub labels: Vec<str>
+}
+
+pub fn Name.parse(s: str) -> Name {
+    let labels: Vec<str> = []
+    for l in s.split(".") { if !l.is_empty() { labels.push(l.clone()) } }
+    Name { labels }
+}
+
+/// Lowercased dotted form, for use as a map key.
+pub fn Name.key(n: Name) -> str { std.text.ascii_lower_str(std.text.join(n.labels, ".")) }
+
+/// Dotted form without a trailing `.local`.
+pub fn Name.host(n: Name) -> str {
+    let k = n.labels.len()
+    if k > 0 && std.text.eq_ignore_ascii_case(n.labels[k - 1], "local") {
+        return std.text.join(n.labels.slice(0, k - 1), ".")
+    }
+    std.text.join(n.labels, ".")
+}
+
+/// An `Instance._svc._tcp.local` name split apart.
+@derive(Eq)
+pub struct Instance {
+    pub instance: str
+    pub service: str
+}
+
+/// Split `Instance._svc._tcp.local` into (`Instance`, `_svc._tcp`).
+pub fn Name.split_instance(n: Name) -> Option<Instance> {
+    let k = n.labels.len()
+    if k < 4 || !std.text.eq_ignore_ascii_case(n.labels[k - 1], "local") { return .None }
+    let proto = n.labels[k - 2].clone()
+    let svc = n.labels[k - 3].clone()
+    if !svc.starts_with("_") || !(proto == "_tcp" || proto == "_udp") { return .None }
+    // Instance is everything before the service type (normally one label).
+    .Some(Instance { instance: std.text.join(n.labels.slice(0, k - 3), "."), service: "$svc.$proto" })
+}
+
+pub enum RData {
+    A { ip: u32 },
+    Ptr { target: Name },
+    Srv { target: Name },
+    Txt { strings: Vec<str> },
+    Other,
+}
+
+pub struct Record {
+    pub name: Name
+    pub data: RData
+}
+
+pub struct Question {
+    pub name: Name
+    pub qtype: u16
+}
+
+/// Build a query with the given questions. `unicast` sets the mDNS QU bit,
+/// asking responders to reply directly to us.
+pub fn build_query(questions: Vec<Question>, unicast: bool) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    // id, flags
+    buf.push_u32_be(0)
+    buf.push_u16_be(questions.len().to_u16())
+    // an, ns, ar counts
+    buf.push_u16_be(0)
+    buf.push_u32_be(0)
+    for q in questions {
+        for label in q.name.labels {
+            // DNS labels are at most 63 bytes.
+            let len = if label.len() > 63 { 63 } else { label.len() }
+            buf.push_byte(len.to_u8())
+            let lb = std.bytes.of_str(label)
+            buf.push_bytes(lb.view_of()[0..len])
+        }
+        buf.push_byte(0)
+        buf.push_u16_be(q.qtype)
+        buf.push_u16_be(if unicast { 0x8001 } else { 0x0001 })
+    }
+    buf
+}
+
+priv struct Reader {
+    pos: u64
+}
+
+priv fn rd_u8(buf: [u8], mut r: Reader) -> Option<u8> {
+    if r.pos >= buf.len() { return .None }
+    let v = buf[r.pos]
+    r.pos += 1
+    .Some(v)
+}
+
+priv fn rd_u16(buf: [u8], mut r: Reader) -> Option<u16> {
+    if r.pos + 2 > buf.len() { return .None }
+    let v = (buf[r.pos].to_u16() << 8) | buf[r.pos + 1].to_u16()
+    r.pos += 2
+    .Some(v)
+}
+
+priv fn rd_u32(buf: [u8], mut r: Reader) -> Option<u32> {
+    let .Some(hi) = rd_u16(buf, mut r) else { return .None }
+    let .Some(lo) = rd_u16(buf, mut r) else { return .None }
+    .Some((hi.to_u32() << 16) | lo.to_u32())
+}
+
+/// Read a possibly-compressed name, leaving `pos` just past it.
+priv fn rd_name(buf: [u8], mut r: Reader) -> Option<Name> {
+    let labels: Vec<str> = []
+    let pos = r.pos
+    let resume: Option<u64> = .None
+    let jumps: u64 = 0
+    loop {
+        if pos >= buf.len() { return .None }
+        let len = buf[pos].to_u64()
+        let tag = len & 0xc0
+        if tag == 0 && len == 0 {
+            pos += 1
+            break
+        } else if tag == 0 {
+            if pos + 1 + len > buf.len() { return .None }
+            labels.push(sanitize(std.text.from_utf8_lossy(buf[(pos + 1)..(pos + 1 + len)])))
+            pos += 1 + len
+        } else if tag == 0xc0 {
+            if pos + 1 >= buf.len() { return .None }
+            let lo = buf[pos + 1].to_u64()
+            if resume.is_none() { resume = .Some(pos + 2) }
+            pos = ((len & 0x3f) << 8) | lo
+            jumps += 1
+            if jumps > 32 { return .None }
+        } else {
+            return .None
+        }
+    }
+    r.pos = resume ?? pos
+    .Some(Name { labels })
+}
+
+/// Parse a response, returning every resource record from the answer,
+/// authority and additional sections. Returns `None` for queries or garbage.
+pub fn parse_dns_response(buf: [u8]) -> Option<Vec<Record>> {
+    let r = Reader { pos: 0 }
+    let .Some(_id) = rd_u16(buf, mut r) else { return .None }
+    let .Some(flags) = rd_u16(buf, mut r) else { return .None }
+    // A query, not a response.
+    if flags & 0x8000 == 0 { return .None }
+    let .Some(qd) = rd_u16(buf, mut r) else { return .None }
+    let .Some(an) = rd_u16(buf, mut r) else { return .None }
+    let .Some(ns) = rd_u16(buf, mut r) else { return .None }
+    let .Some(ar) = rd_u16(buf, mut r) else { return .None }
+    for _ in 0..qd.to_u64() {
+        if rd_name(buf, mut r).is_none() { return .None }
+        if rd_u32(buf, mut r).is_none() { return .None }
+    }
+    let total = an.to_u64() + ns.to_u64() + ar.to_u64()
+    // The counts are untrusted; a record takes at least MIN_RECORD bytes, so
+    // don't reserve room for more records than the packet could hold.
+    let room = if buf.len() > r.pos { (buf.len() - r.pos) / MIN_RECORD } else { 0 }
+    let records: Vec<Record> = Vec.with_capacity(if total < room { total } else { room })
+    for _ in 0..total {
+        let .Some(name) = rd_name(buf, mut r) else { return .None }
+        let .Some(rtype) = rd_u16(buf, mut r) else { return .None }
+        let .Some(_class) = rd_u16(buf, mut r) else { return .None }
+        let .Some(_ttl) = rd_u32(buf, mut r) else { return .None }
+        let .Some(rdlen) = rd_u16(buf, mut r) else { return .None }
+        let start = r.pos
+        let end = start + rdlen.to_u64()
+        if end > buf.len() { return .None }
+        let data: RData = if rtype == TYPE_A && rdlen == 4 {
+            .A(ip_from_octets(buf[start], buf[start + 1], buf[start + 2], buf[start + 3]))
+        } else if rtype == TYPE_PTR {
+            let .Some(t) = rd_name(buf, mut r) else { return .None }
+            .Ptr(t)
+        } else if rtype == TYPE_SRV {
+            // priority, weight, port
+            r.pos += 6
+            let .Some(t) = rd_name(buf, mut r) else { return .None }
+            .Srv(t)
+        } else if rtype == TYPE_TXT {
+            let strings: Vec<str> = []
+            while r.pos < end {
+                let n = buf[r.pos].to_u64()
+                r.pos += 1
+                let take = if n < end - r.pos { n } else { end - r.pos }
+                if take > 0 { strings.push(sanitize(std.text.from_utf8_lossy(buf[r.pos..(r.pos + take)]))) }
+                r.pos += take
+            }
+            .Txt(strings)
+        } else {
+            .Other
+        }
+        r.pos = end
+        records.push(Record { name, data })
+    }
+    .Some(records)
+}

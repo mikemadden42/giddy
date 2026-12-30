@@ -1,0 +1,71 @@
+namespace giddy
+
+priv fn test_device() -> Device { Device.new(ip_from_octets(10, 0, 0, 9), 0) }
+
+test "apple models" {
+    let d = test_device()
+    d.mdns_model = .Some("AppleTV11,1")
+    assert classify(d) == .Some(.Tv)
+    d.mdns_model = .Some("MacBookPro18,3")
+    assert classify(d) == .Some(.Computer)
+    d.mdns_model = .Some("AudioAccessory5,1")
+    assert classify(d) == .Some(.Speaker)
+    d.mdns_model = .Some("Watch6,1")
+    assert classify(d) == .Some(.Watch)
+}
+
+test "services beat names" {
+    let d = test_device()
+    d.rdns = .Some("office-tv")
+    d.services.insert("_ipp._tcp", "Brother")
+    assert classify(d) == .Some(.Printer)
+}
+
+test "name keywords" {
+    let d = test_device()
+    d.mdns_host = .Some("Guest-iPhone")
+    assert classify(d) == .Some(.Phone)
+    d.mdns_host = .Some("Kitchen-iPad")
+    assert classify(d) == .Some(.Tablet)
+    // "tv" must be a whole word, not part of "tvheadend"-style names.
+    d.mdns_host = .Some("tvheadend")
+    assert classify(d).is_none()
+    d.mdns_host = .Some("living-room-tv")
+    assert classify(d) == .Some(.Tv)
+    d.mdns_host = .None
+    d.rdns = .Some("michaelplewatch.mpcnet")
+    assert classify(d) == .Some(.Watch)
+}
+
+test "web realm names mesh nodes" {
+    let d = test_device()
+    d.http = .Some(HttpInfo { server: .None, realm: .Some("NETGEAR Orbi-micro"), title: .None })
+    assert classify(d) == .Some(.Network)
+}
+
+test "ports and vendor fallbacks" {
+    let d = test_device()
+    d.set_mac(Mac { bits: 0x4e9e78000007 })
+    assert classify(d).is_none()
+    d.open_ports.insert(62078)
+    assert classify(d) == .Some(.Mobile)
+
+    let n = test_device()
+    n.vendor = .Some("Nintendo Co.,Ltd")
+    assert classify(n) == .Some(.Console)
+
+    // An Apple device answering NetBIOS is a Mac with file sharing on.
+    let a = test_device()
+    a.vendor = .Some("Apple, Inc.")
+    assert classify(a).is_none()
+    a.sources = a.sources | SRC_NETBIOS
+    assert classify(a) == .Some(.Computer)
+}
+
+test "amazon spotify is an echo" {
+    let d = test_device()
+    d.vendor = .Some("Amazon Technologies Inc.")
+    assert classify(d).is_none()
+    d.services.insert("_spotify-connect._tcp", "SpotifyConnect")
+    assert classify(d) == .Some(.Speaker)
+}

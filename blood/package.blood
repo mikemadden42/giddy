@@ -1,0 +1,11 @@
+Package {
+    name: "giddy"
+    version: "0.4.2"
+    entry: "giddy.main"
+    ffi: Ffi { symbols: ["if_nametoindex", "sysctl", "getnameinfo", "gethostname"] }
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

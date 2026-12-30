@@ -1,0 +1,306 @@
+namespace giddy
+
+// Subnet sweep, in two phases. First a single UDP datagram to every
+// address: to send anything on the local link the kernel must resolve the
+// target's MAC via ARP, so this fills the neighbor cache for every live
+// host, with no raw sockets or root needed. Then TCP connection attempts,
+// only to the hosts that answered ARP, to learn open ports and banners.
+//
+// Large ranges go in chunks: each chunk's neighbor entries are read soon
+// after its datagrams settle, while the next chunk is being sent, because
+// the kernel's neighbor table is small (1,024 entries by default on Linux)
+// and would otherwise evict live hosts before we read them.
+
+/// Hosts probed at once. Each uses one socket per TCP port, so keep this
+/// well under typical file-descriptor limits. The packet rate is limited
+/// separately by the pacer.
+priv const CONCURRENCY: u64 = 64
+/// How long to wait after the last datagram for ARP replies to arrive.
+priv const ARP_SETTLE_MS: u64 = 1500
+/// Addresses per chunk: well under the neighbor table's size.
+priv const CHUNK: u64 = 256
+/// Report phase-one progress every this many addresses, not every one.
+priv const PROGRESS_EVERY: u64 = 32
+/// Back-pressure never slows the sweep below this many packets per second.
+pub const MIN_RATE: u64 = 10
+priv const CONNECT_TIMEOUT_MS: u64 = 800
+priv const BANNER_TIMEOUT_MS: u64 = 2500
+priv const MAX_RESPONSE: u64 = 65536
+/// Common ports; a SYN-ACK or RST from any of them proves the host is up.
+priv const TCP_PORTS: [u16; 5] = [80, 443, 22, 445, 62078]
+/// UDP discard: a harmless datagram that still requires ARP resolution to
+/// send. (NetBIOS on 137 gets a real query from the NetBIOS scanner.)
+priv const UDP_PORT: u16 = 9
+
+/// Kept across cycles for the whole scan session: services whose banners
+/// were already read, so each is only asked once, and whether we've already
+/// warned that `--sweep` doesn't fit this interface.
+pub struct SweepState {
+    pub grabbed: std.sync.Mutex<Set<u64>>
+    pub warned_range: std.sync.Atomic<bool>
+}
+
+pub fn SweepState.new() -> SweepState {
+    SweepState { grabbed: std.sync.Mutex.new(Set.new()), warned_range: std.sync.Atomic.new(false) }
+}
+
+pub fn SweepState.close(move s: SweepState) {
+    let SweepState { grabbed, warned_range } = s
+    let _ = std.sync.Mutex.into_inner(move grabbed)
+    let _ = std.sync.Atomic.into_inner(move warned_range)
+}
+
+priv fn first_visit(state: SweepState, ip: u32, port: u16) -> bool {
+    let key: u64 = (ip.to_u64() << 16) | port.to_u64()
+    state.grabbed.with { mut seen => seen.insert(key) }
+}
+
+// --- Pacing ----------------------------------------------------------------
+
+/// Spaces probe packets (UDP datagrams and TCP connection attempts) to at
+/// most `rate` per second, without bursting to catch up after a pause.
+/// Halves the rate when the OS signals back-pressure.
+pub struct PacerState {
+    pub next_ns: u64
+    pub gap_ns: u64
+    pub slowed_at_ns: u64
+}
+
+pub fn PacerState.new(rate: u64, now_ns: u64) -> PacerState {
+    PacerState { next_ns: now_ns, gap_ns: 1000000000 / (if rate == 0 { 1 } else { rate }), slowed_at_ns: 0 }
+}
+
+/// Claim the next send slot; returns when (ns) this packet may go.
+pub fn PacerState.claim(mut s: PacerState, now_ns: u64) -> u64 {
+    let at = if s.next_ns > now_ns { s.next_ns } else { now_ns }
+    s.next_ns = at + s.gap_ns
+    at
+}
+
+/// Halve the rate, at most once a second so one burst of errors counts
+/// once. Returns the new rate (packets per second) if it changed.
+pub fn PacerState.back_off(mut s: PacerState, now_ns: u64) -> Option<u64> {
+    if s.slowed_at_ns != 0 && now_ns - s.slowed_at_ns < 1000000000 { return .None }
+    let slowest = 1000000000 / MIN_RATE
+    if s.gap_ns >= slowest { return .None }
+    s.gap_ns = if s.gap_ns * 2 < slowest { s.gap_ns * 2 } else { slowest }
+    s.slowed_at_ns = now_ns
+    .Some(1000000000 / s.gap_ns)
+}
+
+priv fn pace(pacer: std.sync.Mutex<PacerState>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let at = pacer.with { mut s => s.claim(now) }
+    if at > now { std.sys.Clock.sleep(std.time.Duration { ns: (at - now).to_i64() }) }
+}
+
+priv fn slow_down(pacer: std.sync.Mutex<PacerState>, ch: std.sync.Channel<Msg>, em: Emit) needs { std.sys.Clock, terminal.TermWakeSys } {
+    let now = std.sys.Clock.now()
+    let changed = pacer.with { mut s => s.back_off(now) }
+    if changed is .Some(rate) { emit(ch, em, .Error("Network is pushing back; sweep slowed to $rate packets/s")) }
+}
+
+/// The OS is out of buffer space: we're sending faster than it, or the
+/// network, can take.
+priv fn is_backpressure(code: i32) -> bool { code == std.os.ENOBUFS || code == std.os.ENOMEM }
+
+/// Sum `table_fulls` over every CPU's row of `/proc/net/stat/arp_cache`.
+/// The values are hexadecimal, and the header names the columns. Linux
+/// drops datagrams silently when the neighbor table is full, but counts it
+/// here.
+pub fn parse_arp_stat(text: str) -> Option<u64> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let header = lines[0].split_whitespace()
+    let col = header.len()
+    for i in 0..header.len() { if header[i] == "table_fulls" { col = i } }
+    if col == header.len() { return .None }
+    let total: u64 = 0
+    for i in 1..lines.len() {
+        let f = lines[i].split_whitespace()
+        if col >= f.len() { return .None }
+        let hex = f[col].clone()
+        let v: u64 = 0
+        for k in 0..hex.len() {
+            let b = std.text.ascii_lower(hex.byte(k))
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { return .None }
+            v = v * 16 + d
+        }
+        total += v
+    }
+    .Some(total)
+}
+
+priv fn arp_pressure_count() -> Option<u64> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let text = std.sys.Fs.read_text("/proc/net/stat/arp_cache") catch { _ => return .None }
+    parse_arp_stat(text)
+}
+
+// --- The sweep -------------------------------------------------------------
+
+@derive(Copy)
+priv struct Settled {
+    due_ms: u64
+    from: u64
+    to: u64
+}
+
+priv fn progress(ch: std.sync.Channel<Msg>, em: Emit, done: std.sync.Atomic<u64>, total: std.sync.Atomic<u64>) needs { terminal.TermWakeSys } {
+    emit(ch, em, .SweepProgress { done: done.load(.Relaxed), total: total.load(.Relaxed) })
+}
+
+pub fn sweep_targets_for(iface: Iface, range: Option<Cidr>) -> Vec<u32> {
+    if range is .Some(r) {
+        if iface.covers(r) { return iface.targets_in(r) }
+    }
+    iface.sweep_targets()
+}
+
+pub fn sweep_run(iface: Iface, cfg: ScanConfig, ch: std.sync.Channel<Msg>, em: Emit, state: SweepState) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
+    if cfg.range is .Some(r) {
+        if !iface.covers(r) && !state.warned_range.swap(true, .Relaxed) {
+            emit(ch, em, .Error("--sweep ${r.text()} is not on ${iface.name}; sweeping its default range"))
+        }
+    }
+    let targets = sweep_targets_for(iface, cfg.range)
+    let udp = bound_socket(iface.ip)?
+    defer std.os.close_quiet(move udp)
+    let pacer = std.sync.Mutex.new(PacerState.new(cfg.rate, std.sys.Clock.now()))
+    // Progress counts datagram addresses plus TCP hosts; the total grows as
+    // live hosts are found.
+    let total = std.sync.Atomic.new(targets.len())
+    let done = std.sync.Atomic.new<u64>(0)
+    progress(ch, em, done, total)
+    let settled = std.sync.Channel.new<Settled>(0)
+    scope {
+        let prober = fork { sweep_prober(iface, targets, settled, ch, em, state, pacer, done, total) }
+        let pressure = arp_pressure_count()
+        let at: u64 = 0
+        while at < targets.len() && !stopped() {
+            let end = if at + CHUNK < targets.len() { at + CHUNK } else { targets.len() }
+            for i in at..end {
+                if stopped() { break }
+                pace(pacer)
+                let sent = try std.os.send_to(udp, sockaddr(targets[i], UDP_PORT), [0])
+                if sent is .Err(e) { if is_backpressure(e.code) { slow_down(pacer, ch, em) } }
+                if done.fetch_add(1, .Relaxed) % PROGRESS_EVERY == 0 { progress(ch, em, done, total) }
+            }
+            let now_count = arp_pressure_count()
+            if pressure is .Some(a) {
+                if now_count is .Some(b) { if b > a { slow_down(pacer, ch, em) } }
+            }
+            if now_count.is_some() { pressure = now_count }
+            let _ = settled.send(Settled { due_ms: now_ms() + ARP_SETTLE_MS, from: at, to: end })
+            at = end
+        }
+        std.sync.Channel.close(settled)
+        prober.join_ok()
+    }
+    std.sync.Channel.release(settled)
+    let _ = std.sync.Mutex.into_inner(move pacer)
+    progress(ch, em, done, total)
+}
+
+/// Phase two: as each chunk settles, TCP-probe its hosts that resolved.
+priv fn sweep_prober(iface: Iface, targets: Vec<u32>, settled: std.sync.Channel<Settled>, ch: std.sync.Channel<Msg>, em: Emit, state: SweepState, pacer: std.sync.Mutex<PacerState>, done: std.sync.Atomic<u64>, total: std.sync.Atomic<u64>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, SysFfi, terminal.TermWakeSys } {
+    loop {
+        let chunk = settled.recv() catch { _ => break }
+        while !stopped() && now_ms() < chunk.due_ms { sleep_ms(50) }
+        if stopped() { break }
+        let hosts = select_resolved(iface, targets.slice(chunk.from, chunk.to), read_neighbors(iface.name))
+        let _ = total.fetch_add(hosts.len(), .Relaxed)
+        if hosts.is_empty() { continue }
+        let width = if hosts.len() < CONCURRENCY { hosts.len() } else { CONCURRENCY }
+        std.tasks.for_n_unordered(hosts.len(), width) { i =>
+            probe_tcp(iface.ip, hosts[i], ch, em, state, pacer)
+            let _ = done.fetch_add(1, .Relaxed)
+            progress(ch, em, done, total)
+        }
+    }
+}
+
+/// The addresses in `chunk` that now have a MAC in the neighbor table.
+/// Returns all of `chunk`, so TCP still covers it, when the table can't be
+/// read or shows nothing on our subnet at all. A real table always has at
+/// least the gateway, so an empty one means we can't see it: macOS hides it
+/// from unsigned builds.
+pub fn select_resolved(iface: Iface, chunk: Vec<u32>, entries: Option<Vec<Neighbor>>) -> Vec<u32> {
+    let .Some(es) = entries else { return chunk.clone() }
+    let known: Set<u32> = Set.new()
+    for e in es { if iface.contains(e.ip) { let _ = known.insert(e.ip) } }
+    if known.len() == 0 { return chunk.clone() }
+    let out: Vec<u32> = []
+    for ip in chunk { if known.contains(ip) { out.push(ip) } }
+    out
+}
+
+/// Probe result per port: -1 no answer, 0 refused (host up), else the open port.
+priv fn probe_port(src: u32, ip: u32, port: u16, ch: std.sync.Channel<Msg>, em: Emit, state: SweepState, pacer: std.sync.Mutex<PacerState>) -> i32 needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+    pace(pacer)
+    let fd = connect_from(src, ip, port, CONNECT_TIMEOUT_MS) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ECONNREFUSED { return 0 }
+            if is_backpressure(code) { slow_down(pacer, ch, em) }
+            return -1
+        },
+    }
+    if first_visit(state, ip, port) {
+        if grab_banner(fd, src, ip, port) is .Some(b) { emit(ch, em, .Banner { ip, banner: b }) }
+    }
+    std.os.close_quiet(move fd)
+    port.to_i32()
+}
+
+priv fn probe_tcp(src: u32, ip: u32, ch: std.sync.Channel<Msg>, em: Emit, state: SweepState, pacer: std.sync.Mutex<PacerState>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let results = std.tasks.for_n_bounded(5, 5) { k => probe_port(src, ip, TCP_PORTS[k], ch, em, state, pacer) }
+    for r in results {
+        if r == 0 { emit(ch, em, .Alive { ip, open_port: .None }) }
+        if r > 0 { emit(ch, em, .Alive { ip, open_port: .Some(r.to_u16()) }) }
+    }
+}
+
+// --- Banners ---------------------------------------------------------------
+
+/// Read what a service says about itself on a freshly connected stream:
+/// the SSH version greeting, or an HTTP `GET /` for the `Server` header,
+/// login realm and page title.
+priv fn grab_banner(fd: std.os.Fd, src: u32, ip: u32, port: u16) -> Option<Banner> needs { std.os.Libc, std.sys.Clock } {
+    let deadline = now_ms() + BANNER_TIMEOUT_MS
+    if port == 22 {
+        let raw = read_until(fd, 256, deadline, true)
+        let .Some(line) = parse_ssh_banner(raw) else { return .None }
+        return .Some(.Ssh(line))
+    }
+    if port != 80 { return .None }
+    let .Some(first) = http_fetch(fd, ip, "/", deadline) else { return .None }
+    let info = parse_http(first)
+    // Follow one same-host plain-HTTP redirect (e.g. `/` -> `/login.html`)
+    // to find a title; anything else just keeps what we have.
+    if info.title.is_none() {
+        if same_host_redirect(first, ip) is .Some(path) {
+            let left = if deadline > now_ms() { deadline - now_ms() } else { 0 }
+            if left > 0 {
+                if (try connect_from(src, ip, 80, left)) is .Ok(fd2) {
+                    let second = http_fetch(fd2, ip, path, deadline)
+                    std.os.close_quiet(move fd2)
+                    if second is .Some(text) {
+                        let next = parse_http(text)
+                        info.title = next.title
+                        if info.realm.is_none() { info.realm = next.realm }
+                        if info.server.is_none() { info.server = next.server }
+                    }
+                }
+            }
+        }
+    }
+    if info == HttpInfo.empty() { .None } else { .Some(.Http(info)) }
+}
+
+priv fn http_fetch(fd: std.os.Fd, ip: u32, path: str, deadline: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let req = "GET $path HTTP/1.0\r\nHost: ${ip_text(ip)}\r\nUser-Agent: giddy\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+    if !write_all(fd, std.bytes.of_str(req), deadline) { return .None }
+    // Devices often never close the connection; keep whatever arrived.
+    let body = read_until(fd, MAX_RESPONSE, deadline, false)
+    if body.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(body)) }
+}

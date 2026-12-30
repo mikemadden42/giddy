@@ -1,0 +1,66 @@
+namespace giddy
+
+test "huge counts in a tiny packet" {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert parse_dns_response(b).is_none()
+}
+
+test "labels are sanitized" {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 'a', 0x1b, 'b', 0, 0, 12, 0, 1, 0, 0, 0, 120, 0, 1, 0]
+    let recs = parse_dns_response(b) ?? []
+    assert recs.len() == 1
+    assert recs[0].name.labels == ["ab"]
+}
+
+test "query layout" {
+    let q = build_query([Question { name: Name.parse("_http._tcp.local"), qtype: TYPE_PTR }], true)
+    let v = q.view_of()
+    assert v[4] == 0 && v[5] == 1
+    assert v[12] == 5 && v[13] == '_' && v[14] == 'h'
+    let n = v.len()
+    assert v[n - 4] == 0 && v[n - 3] == 12 && v[n - 2] == 0x80 && v[n - 1] == 1
+}
+
+test "parse compressed response" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 1])
+    // offset 12: _http._tcp.local
+    b.push_byte(5)
+    b.push_str("_http")
+    b.push_byte(4)
+    b.push_str("_tcp")
+    b.push_byte(5)
+    b.push_str("local")
+    b.push_byte(0)
+    b.push_bytes([0, 12, 0, 1, 0, 0, 0, 120])
+    // rdata: "My Printer" + pointer to offset 12
+    b.push_u16_be(13)
+    b.push_byte(10)
+    b.push_str("My Printer")
+    b.push_bytes([0xc0, 12])
+    b.push_byte(7)
+    b.push_str("printer")
+    // -> "local"
+    b.push_bytes([0xc0, 23])
+    b.push_bytes([0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 10, 0, 0, 72])
+
+    let recs = parse_dns_response(b.view_of()) ?? []
+    assert recs.len() == 2
+    assert recs[0].name.key() == "_http._tcp.local"
+    let ok = match recs[0].data {
+        .Ptr(t) => t.split_instance() == .Some(Instance { instance: "My Printer", service: "_http._tcp" }),
+        _ => false,
+    }
+    assert ok
+    assert recs[1].name.host() == "printer"
+    let a = match recs[1].data {
+        .A(ip) => ip,
+        _ => 0,
+    }
+    assert a == ip_from_octets(10, 0, 0, 72)
+}
+
+test "pointer loops are rejected" {
+    let b: Vec<u8> = [0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xc0, 12]
+    assert parse_dns_response(b).is_none()
+}

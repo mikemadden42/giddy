@@ -1,0 +1,54 @@
+namespace giddy
+
+priv fn export_sample() -> Device {
+    let d = Device.new(ip_from_octets(10, 0, 0, 72), 0)
+    d.set_mac(Mac { bits: 0x94ddf8000006 })
+    d.vendor = .Some("Brother Industries, LTD.")
+    d.rdns = .Some("printer, \"office\"")
+    d.open_ports.insert(443)
+    d.open_ports.insert(80)
+    d.sources = SRC_ARP | SRC_TCP
+    d.services.insert("_ipp._tcp", "Brother")
+    d
+}
+
+test "csv quotes and joins" {
+    assert csv_field("plain") == "plain"
+    assert csv_field("a,b") == "\"a,b\""
+    assert csv_field("=HYPERLINK(\"x\")") == "\"'=HYPERLINK(\"\"x\"\")\""
+    assert csv_field("+1") == "'+1"
+    assert csv_field("-2") == "'-2"
+    assert csv_field("@SUM(A1)") == "'@SUM(A1)"
+    assert csv_field("a=b") == "a=b"
+    assert csv_field("say \"hi\"") == "\"say \"\"hi\"\"\""
+
+    let text = render_csv([export_sample()])
+    let lines = text.split("\r\n")
+    assert lines[0].starts_with("ip,type,name,mac,")
+    assert lines[1].starts_with("10.0.0.72,printer,\"printer, \"\"office\"\"\",94:dd:f8:00:00:06,false,\"Brother Industries, LTD.\",")
+    assert lines[1].contains(",80;443,arp;tcp,false,false")
+}
+
+test "json has a stable shape" {
+    let iface = Iface { name: "eth0", ip: ip_from_octets(10, 0, 0, 2), prefix: 24, mac: .None, gateway: .None }
+    let text = render_json(iface, [export_sample()], 1700000000)
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    assert c.field("network")?.as_str()? == "10.0.0.2/24"
+    let dev = c.field("devices")?.index(0)?
+    assert dev.field("ip")?.as_str()? == "10.0.0.72"
+    assert dev.field("type")?.as_str()? == "printer"
+    assert dev.field("manufacturer")?.as_str()? == "Brother Industries, LTD."
+    assert text.contains("\"open_ports\": [\n        80,\n        443\n      ]")
+    assert text.contains("\"seen_via\": [\n        \"arp\",\n        \"tcp\"\n      ]")
+    assert dev.field("services")?.index(0)?.field("label")?.as_str()? == "IPP printer"
+    assert text.contains("\"upnp\": null")
+    assert text.contains("\"ssh\": null")
+}
+
+test "table columns" {
+    let text = render_table([export_sample()])
+    let lines = text.lines()
+    assert lines[0] == "IP               TYPE        NAME                              MAC                MANUFACTURER"
+    assert lines[1].starts_with("10.0.0.72        printer     printer, \"office\"")
+    assert lines[1].ends_with("94:dd:f8:00:00:06  Brother Industries, LTD.")
+}

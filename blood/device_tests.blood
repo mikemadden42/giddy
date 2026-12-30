@@ -1,0 +1,70 @@
+namespace giddy
+
+test "opaque names" {
+    assert looks_opaque("01234567-89AB-CDEF-0123-456789ABCDEF")
+    assert looks_opaque("0123456789abcdef0123456789abc")
+    assert !looks_opaque("Bedroom")
+    assert !looks_opaque("cafe")
+    assert looks_opaque("nearby-presence-nsd-00000000-1111-2222-3333-444444444444")
+    assert !looks_opaque("Office-Laptop")
+    assert !looks_opaque("Kitchen-iPhone-17")
+    assert looks_opaque("N18XA-XE577-G94C1-3R0EE-RAJXJ-15AAC|4bafb6ca-a761-47e6-8343-499")
+    assert looks_opaque("I0xKUVb8n14AAA")
+    assert looks_opaque("Android_VT4RRQL7")
+    assert looks_opaque("android_wlr2lkqr")
+    assert !looks_opaque("android_phone")
+    assert looks_opaque("d2:e9:c1:bd:80:86@fe80::d0e9:c1ff:febd:8086-supportsRP-24")
+    assert !looks_opaque("Guest@Home")
+    assert !looks_opaque("Android")
+    assert !looks_opaque("MacBookPro16")
+    assert !looks_opaque("Daddy-Pigs-iPhone-17")
+    assert !looks_opaque("DESKTOP-C5FLT60")
+    assert !looks_opaque("rnp5838797bb679")
+}
+
+test "web labels" {
+    assert is_useful_label("NETGEAR Orbi-micro")
+    assert is_useful_label("Brother DCP-L2640DW")
+    assert !is_useful_label("401 Authorization")
+    assert !is_useful_label("Login")
+    assert !is_useful_label("Index of /")
+    assert !is_useful_label("Restricted area")
+}
+
+test "announcements are capped per device" {
+    let d = Device.new(ip_from_octets(10, 0, 0, 9), 0)
+    for i in 0..100u64 {
+        let rec = MdnsRecord { ip: d.ip, hostname: .None, instance: .Some("x$i"), service: .Some("_fake$i._tcp"), friendly: .None, model: .None }
+        d.apply_mdns(rec, 1)
+        d.apply_ssdp(SsdpRecord { ip: d.ip, server: .None, location: .None, st: .Some("urn:fake:$i") }, 1)
+    }
+    assert d.services.len() == MAX_PER_DEVICE
+    assert d.ssdp_types.len() == MAX_PER_DEVICE
+    let rec = MdnsRecord { ip: d.ip, hostname: .None, instance: .Some("renamed"), service: .Some("_fake0._tcp"), friendly: .None, model: .None }
+    d.apply_mdns(rec, 2)
+    assert d.services.lookup("_fake0._tcp") == .Some("renamed")
+}
+
+test "instance cleanup" {
+    assert clean_instance_name("A1B2C3D4E5F6@Living Room") == "Living Room"
+    assert clean_instance_name("nas [00:11:22:33:44:55]") == "nas"
+    assert clean_instance_name("Guest's iPad") == "Guest's iPad"
+}
+
+test "names prefer friendlier sources" {
+    let d = Device.new(ip_from_octets(10, 0, 0, 9), 0)
+    assert d.display_name().is_none()
+    d.rdns = .Some("printer.lan")
+    assert d.display_name() == .Some("printer.lan")
+    d.apply_mdns(MdnsRecord { ip: d.ip, hostname: .None, instance: .Some("Den"), service: .Some("_http._tcp"), friendly: .None, model: .None }, 1)
+    assert d.display_name() == .Some("Den")
+    d.apply_mdns(MdnsRecord { ip: d.ip, hostname: .None, instance: .Some("Office Printer"), service: .Some("_ipp._tcp"), friendly: .None, model: .None }, 1)
+    assert d.display_name() == .Some("Office Printer")
+    d.alias = .Some("Mine")
+    assert d.display_name() == .Some("Mine")
+}
+
+test "sanitize strips controls" {
+    assert sanitize("a\u{1b}[2Jb\tc") == "a[2Jb c"
+    assert sanitize("x\u{202e}y") == "xy"
+}

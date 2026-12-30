@@ -1,0 +1,469 @@
+namespace giddy
+
+// Discovery: what the scanners report, and the loop that runs them. Each
+// scan belongs to one interface and one "generation"; cancelling its task
+// stops every worker within about 200 ms.
+
+@derive(Copy, Eq, Ord)
+pub enum Task {
+    Sweep,
+    Mdns,
+    Ssdp,
+    NetBios,
+    Ubiquiti,
+}
+
+pub fn Task.label(t: Task) -> str {
+    match t {
+        .Sweep => "sweep",
+        .Mdns => "mDNS",
+        .Ssdp => "SSDP",
+        .NetBios => "NetBIOS",
+        .Ubiquiti => "Ubiquiti",
+    }
+}
+
+pub enum ScanEvent {
+    /// An entry in the kernel neighbor table. `active` means the kernel has
+    /// recently confirmed the device is reachable.
+    Neighbor { ip: u32, mac: Mac, active: bool },
+    /// A TCP port answered (open or actively refused): the host is up.
+    Alive { ip: u32, open_port: Option<u16> },
+    Mdns { rec: MdnsRecord },
+    Ssdp { rec: SsdpRecord },
+    SsdpDesc { desc: SsdpDescription },
+    NetBios { rec: NetBiosRecord },
+    Ubiquiti { rec: UbntRecord },
+    /// What a service on an open port said about itself.
+    Banner { ip: u32, banner: Banner },
+    ReverseDns { ip: u32, name: str },
+    SweepProgress { done: u64, total: u64 },
+    TaskStarted { task: Task },
+    TaskFinished { task: Task },
+    CycleFinished { next_in_ms: u64 },
+    Error { message: str },
+}
+
+/// Messages for the app: scan events tagged with the generation of the scan
+/// that produced them, so stragglers from a cancelled scan (e.g. after
+/// switching interface) can be told apart, and clock ticks.
+pub enum Msg {
+    Tick,
+    Scan { gen: u64, ev: ScanEvent },
+}
+
+pub struct ScanConfig {
+    pub interval_ms: u64
+    pub sweep: bool
+    /// Maximum sweep probe packets per second.
+    pub rate: u64
+    /// Sweep this range instead of the default block around our address.
+    pub range: Option<Cidr>
+}
+
+/// Where a scan's events go: the app's inbox, plus a waker for the
+/// terminal loop when there is one.
+@derive(Copy)
+pub struct Emit {
+    pub gen: u64
+    pub waker: Option<terminal.Waker>
+}
+
+pub fn emit(ch: std.sync.Channel<Msg>, em: Emit, move ev: ScanEvent) needs { terminal.TermWakeSys } {
+    let _ = ch.send(Msg.Scan { gen: em.gen, ev })
+    if em.waker is .Some(w) { let _ = w.wake() }
+}
+
+/// Run discovery on `iface` until the task running it is cancelled.
+pub fn run_scan(iface: Iface, cfg: ScanConfig, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, SysFfi, terminal.TermWakeSys } {
+    let rdns = std.sync.Channel.new<u32>(0)
+    scope {
+        let arp = fork { arp_poll(iface, ch, em, rdns) }
+        let names = fork { std.tasks.for_n_unordered(8, 8) { _ => rdns_worker(rdns, ch, em) } }
+        let mdns_passive = fork { mdns_listen(iface, ch, em) }
+        let ssdp_passive = fork { ssdp_listen(iface, ch, em) }
+        let ssdp_state = std.sync.Mutex.new(SsdpState.new())
+        let sweep_state = SweepState.new()
+        while !stopped() {
+            all {
+                sweep_then_netbios(iface, cfg, ch, em, sweep_state),
+                tracked_mdns(iface, ch, em),
+                tracked_ssdp(iface, ch, em, ssdp_state),
+                tracked_ubnt(iface, ch, em),
+            }
+            if stopped() { break }
+            emit(ch, em, .CycleFinished(cfg.interval_ms))
+            let until = now_ms() + cfg.interval_ms
+            while !stopped() && now_ms() < until { sleep_ms(100) }
+        }
+        std.sync.Channel.close(rdns)
+        arp.cancel()
+        names.cancel()
+        mdns_passive.cancel()
+        ssdp_passive.cancel()
+        let _ = std.sync.Mutex.into_inner(move ssdp_state)
+        SweepState.close(move sweep_state)
+    }
+    std.sync.Channel.release(rdns)
+}
+
+priv fn started(ch: std.sync.Channel<Msg>, em: Emit, task: Task) needs { terminal.TermWakeSys } { emit(ch, em, .TaskStarted(task)) }
+priv fn finished(ch: std.sync.Channel<Msg>, em: Emit, task: Task) needs { terminal.TermWakeSys } { emit(ch, em, .TaskFinished(task)) }
+
+priv fn report_error(ch: std.sync.Channel<Msg>, em: Emit, task: Task, code: i32) needs { terminal.TermWakeSys } {
+    emit(ch, em, .Error("${task.label()}: ${std.os.Errno { code }.message()}"))
+}
+
+// NetBIOS asks only hosts with ARP entries, so it follows the sweep.
+priv fn sweep_then_netbios(iface: Iface, cfg: ScanConfig, ch: std.sync.Channel<Msg>, em: Emit, state: SweepState) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, SysFfi, terminal.TermWakeSys } {
+    if cfg.sweep {
+        started(ch, em, .Sweep)
+        sweep_run(iface, cfg, ch, em, state) catch { std.os.Errno { code } => report_error(ch, em, .Sweep, code) }
+        finished(ch, em, .Sweep)
+    }
+    if stopped() { return }
+    started(ch, em, .NetBios)
+    netbios_query(iface, ch, em) catch { std.os.Errno { code } => report_error(ch, em, .NetBios, code) }
+    finished(ch, em, .NetBios)
+}
+
+priv fn tracked_mdns(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } {
+    started(ch, em, .Mdns)
+    mdns_query(iface, ch, em) catch { std.os.Errno { code } => report_error(ch, em, .Mdns, code) }
+    finished(ch, em, .Mdns)
+}
+
+priv fn tracked_ssdp(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    started(ch, em, .Ssdp)
+    ssdp_search(iface, ch, em, state) catch { std.os.Errno { code } => report_error(ch, em, .Ssdp, code) }
+    finished(ch, em, .Ssdp)
+}
+
+priv fn tracked_ubnt(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+    started(ch, em, .Ubiquiti)
+    ubnt_query(iface, ch, em) catch { std.os.Errno { code } => report_error(ch, em, .Ubiquiti, code) }
+    finished(ch, em, .Ubiquiti)
+}
+
+// --- Neighbor table and reverse DNS ----------------------------------------
+
+/// Poll the neighbor table every second and report entries on the subnet.
+priv fn arp_poll(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, rdns: std.sync.Channel<u32>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } {
+    let known: Map<u32, u64> = Map.new()
+    let asked: Set<u32> = Set.new()
+    while !stopped() {
+        if read_neighbors(iface.name) is .Some(entries) {
+            for e in entries {
+                if !iface.contains(e.ip) || e.ip == iface.ip { continue }
+                let changed = known.lookup(e.ip) != .Some(e.mac.bits)
+                known.insert(e.ip, e.mac.bits)
+                if changed && asked.insert(e.ip) { let _ = rdns.send(e.ip) }
+                if changed || e.active { emit(ch, em, .Neighbor { ip: e.ip, mac: e.mac, active: e.active }) }
+            }
+        }
+        let until = now_ms() + 1000
+        while !stopped() && now_ms() < until { sleep_ms(100) }
+    }
+}
+
+priv fn rdns_worker(rdns: std.sync.Channel<u32>, ch: std.sync.Channel<Msg>, em: Emit) needs { SysFfi, terminal.TermWakeSys } {
+    loop {
+        let ip = rdns.recv() catch { _ => break }
+        if reverse_lookup(ip) is .Some(raw) {
+            if clean_rdns(raw) is .Some(name) { emit(ch, em, .ReverseDns { ip, name }) }
+        }
+    }
+}
+
+// --- mDNS ------------------------------------------------------------------
+
+priv const MDNS_GROUP: u32 = 0xe00000fb
+priv const MDNS_PORT: u16 = 5353
+priv const META_QUERY: str = "_services._dns-sd._udp.local"
+/// Asked directly as well, since not every responder answers the meta-query.
+priv const COMMON_SERVICES: [str; 24] = [
+    "_device-info._tcp", "_workstation._tcp", "_companion-link._tcp", "_airplay._tcp", "_raop._tcp",
+    "_googlecast._tcp", "_spotify-connect._tcp", "_ipp._tcp", "_printer._tcp", "_pdl-datastream._tcp",
+    "_uscan._tcp", "_smb._tcp", "_ssh._tcp", "_http._tcp", "_hap._tcp", "_homekit._tcp", "_sleep-proxy._udp",
+    "_amzn-wplay._tcp", "_sonos._tcp", "_matter._tcp", "_meshcop._udp", "_esphomelib._tcp",
+    "_home-assistant._tcp", "_hue._tcp",
+]
+/// Questions per packet, keeping queries comfortably under one MTU.
+priv const MDNS_BATCH: u64 = 16
+
+/// What a response told us that's worth asking about next.
+pub struct FollowUp {
+    pub service_types: Vec<Name>
+    pub unresolved: Vec<Name>
+}
+
+priv fn mdns_send(fd: std.os.Fd, questions: Vec<Question>) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < questions.len() {
+        let end = if at + MDNS_BATCH < questions.len() { at + MDNS_BATCH } else { questions.len() }
+        let q = build_query(questions.slice(at, end), true)
+        send_quiet(fd, MDNS_GROUP, MDNS_PORT, q.view_of())
+        at = end
+    }
+}
+
+pub fn reverse_name(ip: u32) -> Name {
+    Name.parse("${ip_octet(ip, 3)}.${ip_octet(ip, 2)}.${ip_octet(ip, 1)}.${ip_octet(ip, 0)}.in-addr.arpa")
+}
+
+pub fn parse_reverse(n: Name) -> Option<u32> {
+    let l = n.labels
+    if l.len() != 6 || !std.text.eq_ignore_ascii_case(l[4], "in-addr") || !std.text.eq_ignore_ascii_case(l[5], "arpa") { return .None }
+    ip_parse("${l[3]}.${l[2]}.${l[1]}.${l[0]}")
+}
+
+/// One active discovery round (~7s).
+priv fn mdns_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
+    let fd = query_socket(iface.ip)?
+    defer std.os.close_quiet(move fd)
+    let asked: Set<str> = Set.new()
+    let initial: Vec<Question> = [Question { name: Name.parse(META_QUERY), qtype: TYPE_PTR }]
+    for s in COMMON_SERVICES { initial.push(Question { name: Name.parse("$s.local"), qtype: TYPE_PTR }) }
+    for q in initial { let _ = asked.insert(q.name.key()) }
+    let next: Vec<Question> = initial.clone()
+    let windows: Vec<u64> = [1500, 1500, 1500, 2500]
+    for round in 0..windows.len() {
+        if stopped() { return }
+        if round == 1 {
+            // Repeat the initial questions once, as multicast is lossy, and
+            // ask known neighbors for their names via reverse lookups.
+            for q in initial { next.push(q.clone()) }
+            if read_neighbors(iface.name) is .Some(neighbors) {
+                for e in neighbors {
+                    if iface.contains(e.ip) { next.push(Question { name: reverse_name(e.ip), qtype: TYPE_PTR }) }
+                }
+            }
+        }
+        mdns_send(fd, std.mem.take(mut next))
+        let follow = FollowUp { service_types: [], unresolved: [] }
+        for d in recv_window(fd, windows[round]) {
+            if parse_dns_response(d.data) is .Some(records) { mdns_process(records, d.src, iface, ch, em, mut follow) }
+        }
+        for name in follow.service_types {
+            if asked.insert(name.key()) { next.push(Question { name: name.clone(), qtype: TYPE_PTR }) }
+        }
+        for name in follow.unresolved {
+            if asked.insert(name.key()) { next.push(Question { name: name.clone(), qtype: TYPE_ANY }) }
+        }
+    }
+}
+
+/// Listen for unsolicited announcements on the shared mDNS port.
+priv fn mdns_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, std.sys.Net, terminal.TermWakeSys } {
+    let fd = group_socket(iface.ip, MDNS_GROUP, MDNS_PORT) catch { _ => return }
+    defer std.os.close_quiet(move fd)
+    while !stopped() {
+        for d in recv_window(fd, 1000) {
+            if parse_dns_response(d.data) is .Some(records) {
+                let follow = FollowUp { service_types: [], unresolved: [] }
+                mdns_process(records, d.src, iface, ch, em, mut follow)
+            }
+        }
+    }
+}
+
+priv fn txt_get(txt: Vec<str>, key: str) -> Option<str> {
+    for kv in txt {
+        let .Ok(p) = try kv.split_once("=") else { continue }
+        let v = p.after.trim()
+        if std.text.eq_ignore_ascii_case(p.before, key) && !v.is_empty() { return .Some(v) }
+    }
+    .None
+}
+
+/// Correlate the records in one response packet and emit per-device facts.
+pub fn mdns_records(records: Vec<Record>, src: u32, mut follow: FollowUp) -> Vec<MdnsRecord> {
+    let out: Vec<MdnsRecord> = []
+    let addrs: Map<str, u32> = Map.new()
+    let srv: Map<str, Name> = Map.new()
+    let txt: Map<str, Vec<str>> = Map.new()
+    let instances: Vec<Name> = []
+    for r in records {
+        match r.data {
+            .A(ip) => addrs.insert(r.name.key(), ip),
+            .Srv(target) => {
+                srv.insert(r.name.key(), target.clone())
+                instances.push(r.name.clone())
+            }
+            .Txt(strings) => txt.insert(r.name.key(), strings.clone()),
+            .Ptr(target) => {
+                if r.name.key() == META_QUERY {
+                    follow.service_types.push(target.clone())
+                } else if parse_reverse(r.name) is .Some(ip) {
+                    out.push(MdnsRecord.host(ip, target.host()))
+                } else if target.split_instance().is_some() {
+                    instances.push(target.clone())
+                }
+            }
+            .Other => {}
+        }
+    }
+    for k in addrs.keys_view() {
+        out.push(MdnsRecord.host(addrs.lookup(k) ?? 0, Name.parse(k).host()))
+    }
+    let seen: Set<str> = Set.new()
+    for inst in instances {
+        let key = inst.key()
+        if !seen.insert(key.clone()) { continue }
+        let .Some(parts) = inst.split_instance() else { continue }
+        let target = srv.lookup(key)
+        if target.is_none() { follow.unresolved.push(inst.clone()) }
+        let ip = src
+        let hostname: Option<str> = .None
+        if target is .Some(t) {
+            if addrs.lookup(t.key()) is .Some(a) { ip = a }
+            hostname = .Some(t.host())
+        }
+        let t = txt.lookup(key) ?? []
+        let model = txt_get(t, "md") ?? (txt_get(t, "model") ?? (txt_get(t, "ty") ?? (txt_get(t, "usb_MDL") ?? "")))
+        out.push(MdnsRecord {
+            ip
+            hostname
+            friendly: txt_get(t, "fn")
+            model: if model.is_empty() { .None } else { .Some(model) }
+            instance: .Some(parts.instance)
+            service: .Some(parts.service)
+        })
+    }
+    out
+}
+
+priv fn mdns_process(records: Vec<Record>, src: u32, iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, mut follow: FollowUp) needs { terminal.TermWakeSys } {
+    for rec in mdns_records(records, src, mut follow) {
+        if iface.contains(rec.ip) { emit(ch, em, .Mdns(rec.clone())) }
+    }
+}
+
+// --- SSDP ------------------------------------------------------------------
+
+priv const SSDP_GROUP: u32 = 0xeffffffa
+priv const MAX_DESCRIPTION: u64 = 262144
+priv const MAX_DESCRIPTION_FETCHES: u64 = 16
+priv const MAX_CACHED_LOCATIONS: u64 = 512
+
+/// Description URLs fetched successfully, kept across cycles.
+pub struct SsdpState {
+    pub fetched: Set<str>
+    pub order: Vec<str>
+}
+
+pub fn SsdpState.new() -> SsdpState { SsdpState { fetched: Set.new(), order: [] } }
+
+pub fn SsdpState.remember(mut s: SsdpState, location: str) {
+    if s.fetched.contains(location) { return }
+    if s.order.len() == MAX_CACHED_LOCATIONS {
+        s.order.reverse()
+        let expired = s.order.pop() ?? ""
+        s.order.reverse()
+        let _ = s.fetched.remove(expired)
+    }
+    let _ = s.fetched.insert(location.clone())
+    s.order.push(location.clone())
+}
+
+priv fn ssdp_search(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } fails { std.os.Errno } {
+    let fd = query_socket(iface.ip)?
+    defer std.os.close_quiet(move fd)
+    for _ in 0..2u64 {
+        if stopped() { return }
+        for st in ["ssdp:all", "upnp:rootdevice"] {
+            let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $st\r\n\r\n"
+            send_quiet(fd, SSDP_GROUP, SSDP_PORT, std.bytes.of_str(msg))
+        }
+        // Description fetches: (location, device ip) pairs not yet fetched.
+        let wanted: Vec<str> = []
+        let owners: Vec<u32> = []
+        for d in recv_window(fd, 2000) {
+            let .Some(rec) = ssdp_handle(d, iface, ch, em) else { continue }
+            let .Some(loc) = rec.location else { continue }
+            let known = state.with { st => st.fetched.contains(loc) }
+            if known || wanted.contains(loc) || wanted.len() >= MAX_DESCRIPTION_FETCHES { continue }
+            wanted.push(loc.clone())
+            owners.push(rec.ip)
+        }
+        if wanted.is_empty() { continue }
+        let ok = std.tasks.for_n_bounded(wanted.len(), MAX_DESCRIPTION_FETCHES) { i => ssdp_describe(wanted[i], owners[i], iface, ch, em) }
+        for i in 0..ok.len() {
+            if ok[i] { state.with { mut st => st.remember(wanted[i]) } }
+        }
+    }
+}
+
+/// Hear NOTIFY announcements on the shared SSDP port. Their descriptions
+/// get fetched on the next active search.
+priv fn ssdp_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, std.sys.Net, terminal.TermWakeSys } {
+    let fd = group_socket(iface.ip, SSDP_GROUP, SSDP_PORT) catch { _ => return }
+    defer std.os.close_quiet(move fd)
+    while !stopped() {
+        for d in recv_window(fd, 1000) { let _ = ssdp_handle(d, iface, ch, em) }
+    }
+}
+
+priv fn ssdp_handle(d: Datagram, iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) -> Option<SsdpRecord> needs { terminal.TermWakeSys } {
+    if !iface.contains(d.src) { return .None }
+    let text = std.text.from_utf8_slice(d.data) catch { _ => return .None }
+    let .Some(rec) = parse_ssdp(text, d.src) else { return .None }
+    emit(ch, em, .Ssdp(rec.clone()))
+    .Some(rec)
+}
+
+/// Fetch a UPnP device description and pull out the interesting fields.
+/// Only literal addresses on the local subnet are contacted, so a device
+/// can't point us at arbitrary hosts.
+priv fn ssdp_describe(location: str, ip: u32, iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) -> bool needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+    let .Some(url) = parse_desc_url(location) else { return false }
+    if !iface.contains(url.host) { return false }
+    let deadline = now_ms() + 4000
+    let fd = connect_from(iface.ip, url.host, url.port, 4000) catch { _ => return false }
+    defer std.os.close_quiet(move fd)
+    let req = "GET ${url.path} HTTP/1.0\r\nHost: ${url.authority}\r\nUser-Agent: giddy\r\nConnection: close\r\n\r\n"
+    if !write_all(fd, std.bytes.of_str(req), deadline) { return false }
+    let body = read_until(fd, MAX_DESCRIPTION, deadline, false)
+    if body.is_empty() { return false }
+    emit(ch, em, .SsdpDesc(parse_ssdp_description(std.text.from_utf8_lossy(body), ip)))
+    true
+}
+
+// --- Ubiquiti and NetBIOS --------------------------------------------------
+
+priv fn ubnt_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } fails { std.os.Errno } {
+    let fd = broadcast_socket(iface.ip)?
+    defer std.os.close_quiet(move fd)
+    // A second pass covers lost datagrams; it's UDP.
+    for _ in 0..2u64 {
+        if stopped() { return }
+        for dst in [iface.broadcast(), 0xffffffff] {
+            for req in ubnt_requests() { send_quiet(fd, dst, UBNT_PORT, req) }
+        }
+        for d in recv_window(fd, 1500) {
+            if !iface.contains(d.src) { continue }
+            if parse_ubnt(d.data, d.src) is .Some(rec) { emit(ch, em, .Ubiquiti(rec.clone())) }
+        }
+    }
+}
+
+/// Query the hosts in the ARP cache (run after the sweep has filled it),
+/// then collect replies. Only resolved hosts are asked: datagrams to empty
+/// addresses would sit in the socket buffer awaiting ARP and stall sends.
+priv fn netbios_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
+    let targets: Vec<u32> = []
+    if read_neighbors(iface.name) is .Some(entries) {
+        for e in entries { if iface.contains(e.ip) { targets.push(e.ip) } }
+    }
+    let fd = bound_socket(iface.ip)?
+    defer std.os.close_quiet(move fd)
+    let req = netbios_request(0x6764)
+    for _ in 0..2u64 {
+        if stopped() { return }
+        for ip in targets { send_quiet(fd, ip, NETBIOS_PORT, req.view_of()) }
+        for d in recv_window(fd, 1200) {
+            if !iface.contains(d.src) { continue }
+            if parse_netbios(d.data, d.src) is .Some(rec) { emit(ch, em, .NetBios(rec.clone())) }
+        }
+    }
+}

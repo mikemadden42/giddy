@@ -1,0 +1,142 @@
+namespace giddy
+
+priv fn test_app() -> App {
+    let iface = Iface { name: "en0", ip: ip_from_octets(10, 0, 0, 10), prefix: 24, mac: .Some(Mac { bits: 0x0a0b0c0d0e0f }), gateway: .Some(ip_from_octets(10, 0, 0, 1)) }
+    let cfg = ScanConfig { interval_ms: 30000, sweep: true, rate: 500, range: .None }
+    let a = App.new([iface], 0, cfg, Aliases { path: .None, map: Map.new() }, Oui.empty(), .Some("bill"), 1000000)
+    a.begin_scan()
+    a
+}
+
+priv fn neighbor(mut a: App, last: u8, mac: u64, active: bool) {
+    let _ = a.on_scan(a.generation, .Neighbor { ip: ip_from_octets(10, 0, 0, last), mac: Mac { bits: mac }, active })
+}
+
+test "self row is added with host name" {
+    let a = test_app()
+    let me = a.devices.lookup(ip_from_octets(10, 0, 0, 10)) ?? Device.new(0, 0)
+    assert me.is_self
+    assert me.rdns == .Some("bill")
+    assert a.view.len() == 1
+}
+
+test "stale same-MAC rows are superseded" {
+    let a = test_app()
+    neighbor(mut a, 50, 0x02aabbccddee, true)
+    // Much later, the phone shows up at a new address.
+    a.now_ms += 600000
+    a.status.cycle_started_ms = .Some(a.now_ms)
+    neighbor(mut a, 51, 0x02aabbccddee, true)
+    assert a.devices.lookup(ip_from_octets(10, 0, 0, 50)).is_none()
+    assert a.devices.lookup(ip_from_octets(10, 0, 0, 51)).is_some()
+    // A live duplicate (e.g. a router answering for two IPs) stays.
+    neighbor(mut a, 52, 0x02aabbccddee, true)
+    assert a.devices.lookup(ip_from_octets(10, 0, 0, 51)).is_some()
+}
+
+test "stale_after grows with long cycles" {
+    let a = test_app()
+    assert a.stale_after_ms() == 90000
+    a.cfg.interval_ms = 60000
+    assert a.stale_after_ms() == 180000
+    a.status.last_cycle_ms = 300000
+    assert a.stale_after_ms() == 450000
+    // A cycle still running counts too.
+    a.status.last_cycle_ms = 0
+    a.status.cycle_started_ms = .Some(a.now_ms - 400000)
+    assert a.stale_after_ms() == 600000
+}
+
+test "late answers don't resurrect rows or cross generations" {
+    let a = test_app()
+    let ip = ip_from_octets(10, 0, 0, 77)
+    let _ = a.on_scan(a.generation, .ReverseDns { ip, name: "ghost.lan" })
+    assert a.devices.lookup(ip).is_none()
+    let _ = a.on_scan(a.generation - 1, .Alive { ip, open_port: .Some(22) })
+    assert a.devices.lookup(ip).is_none()
+    let _ = a.on_scan(a.generation, .Alive { ip, open_port: .Some(22) })
+    assert a.devices.lookup(ip).is_some()
+}
+
+test "sorting by name puts unnamed last and keeps the pinned row" {
+    provide { std.sys.Host } { sort_case() }
+}
+
+priv fn sort_case() needs { std.sys.Fs, std.sys.Process } {
+    let a = test_app()
+    for last in [3u8, 2, 4] { neighbor(mut a, last, 0x001122334400 + last.to_u64(), true) }
+    let _ = a.on_scan(a.generation, .ReverseDns { ip: ip_from_octets(10, 0, 0, 4), name: "alpha" })
+    let _ = a.on_scan(a.generation, .ReverseDns { ip: ip_from_octets(10, 0, 0, 3), name: "Zulu" })
+    a.rebuild_view()
+    assert a.view == [ip_from_octets(10, 0, 0, 2), ip_from_octets(10, 0, 0, 3), ip_from_octets(10, 0, 0, 4), ip_from_octets(10, 0, 0, 10)]
+    // Pin .3, then sort by name.
+    let _ = a.on_key('j', 0)
+    assert a.pinned == .Some(ip_from_octets(10, 0, 0, 3))
+    let _ = a.on_key('s', 0)
+    assert a.sort == .Name
+    assert a.view == [ip_from_octets(10, 0, 0, 4), ip_from_octets(10, 0, 0, 10), ip_from_octets(10, 0, 0, 3), ip_from_octets(10, 0, 0, 2)]
+    assert a.selected == .Some(2)
+    let _ = a.on_key('S', 0)
+    assert a.view[0] == ip_from_octets(10, 0, 0, 2)
+}
+
+test "filter narrows the view" {
+    let a = test_app()
+    neighbor(mut a, 2, 0x001122334402, true)
+    a.filter = "bill"
+    a.rebuild_view()
+    assert a.view == [ip_from_octets(10, 0, 0, 10)]
+}
+
+test "base64 and text helpers" {
+    assert base64(std.bytes.of_str("")) == ""
+    assert base64(std.bytes.of_str("f")) == "Zg=="
+    assert base64(std.bytes.of_str("fo")) == "Zm8="
+    assert base64(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64(std.bytes.of_str("10.0.0.1")) == "MTAuMC4wLjE="
+    assert drop_last_char("héé") == "hé"
+    assert drop_last_char("") == ""
+    assert ago(5000) == "5s"
+    assert ago(180000) == "3m"
+    assert ago(7200000) == "2h"
+}
+
+test "renders the main screen" {
+    let a = test_app()
+    neighbor(mut a, 1, 0x3c378618eea3, true)
+    neighbor(mut a, 4, 0x921e62a7869c, true)
+    let _ = a.on_scan(a.generation, .TaskStarted(.Mdns))
+    a.rebuild_view()
+    let t = tui.TestApp.new_mono<Msg>(140, 20)
+    let _ = t.draw { mut v => draw(mut a, mut v) }
+    assert t.contains(" giddy ")
+    assert t.contains("en0 10.0.0.10/24")
+    assert t.contains("mDNS")
+    assert t.contains("3 devices")
+    assert t.contains("Devices (3)")
+    assert t.contains("sort: IP ↑")
+    assert t.contains("Manufacturer")
+    assert t.contains("Via")
+    assert t.contains("(this device)")
+    assert t.contains("gateway")
+    assert t.contains("private address")
+    assert t.contains("3c:37:86:18:ee:a3")
+    assert t.contains("q quit")
+    // Narrow terminals drop columns.
+    let n = tui.TestApp.new_mono<Msg>(78, 20)
+    let _ = n.draw { mut v => draw(mut a, mut v) }
+    assert !n.contains("Manufacturer")
+    assert !n.contains("Type")
+    // Details and popups.
+    a.details = true
+    let _ = t.draw { mut v => draw(mut a, mut v) }
+    assert t.contains("Details")
+    assert t.contains("Seen via")
+    assert t.contains("NETGEAR") || t.contains("router")
+    a.mode = .Help
+    let _ = t.draw { mut v => draw(mut a, mut v) }
+    assert t.contains("Toggle details panel")
+    let w = tui.TestApp.new_mono<Msg>(100, 30)
+    let _ = w.draw { mut v => draw(mut a, mut v) }
+    assert w.contains("Last seen")
+}
