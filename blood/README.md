@@ -13,7 +13,13 @@ output apart from the timestamp.
 make          # build/giddy, plus build/oui.tsv.gz beside it
 make test     # unit tests, including headless renders of the TUI
 ./build/giddy --once --format json
+make install  # ~/.local/bin/giddy and ~/.local/share/giddy/oui.tsv.gz
 ```
+
+`make install` takes `PREFIX` (e.g. `PREFIX=/usr/local`) or `BINDIR` (e.g.
+`BINDIR=~/bin`). It installs the OUI registry where the binary will find it.
+`make uninstall` removes both files. Copying `build/giddy` somewhere by hand
+leaves the registry behind, and manufacturers show as blank.
 
 Requires Blood 0.0.28, the version `package.lock` was resolved with. A newer
 toolchain refuses to build until you run `blood pkg update`. Supported on macOS
