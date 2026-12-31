@@ -62,7 +62,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let iface = app.current_iface();
     let left = Line::from(vec![
-        Span::styled(" giddy ", Style::new().bg(ACCENT).fg(Color::Black).bold()),
+        // Reverse video: the badge is the accent colour with the terminal's own
+        // background as its text, so it reads in light and dark themes alike.
+        Span::styled(" giddy ", Style::new().fg(ACCENT).reversed().bold()),
         Span::styled(concat!(" v", env!("CARGO_PKG_VERSION"), "  "), muted()),
         Span::styled(iface.name.as_str(), Style::new().fg(ACCENT).bold()),
         Span::raw(" "),
@@ -132,7 +134,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Line::from(spans), area);
 
     if let Some((msg, _)) = &app.toast {
-        let toast = Line::from(Span::styled(format!(" {msg} "), Style::new().bg(Color::Yellow).fg(Color::Black)));
+        let toast = Line::from(Span::styled(format!(" {msg} "), Style::new().fg(Color::Yellow).reversed()));
         // Display width, not char count, so wide characters size correctly.
         let width = to_u16(toast.width()).min(area.width);
         let toast_area = Rect { x: area.right() - width, width, ..area };
@@ -184,7 +186,8 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     widths.push(Constraint::Length(5));
 
     let stale_after = app.stale_after();
-    let rows = app.view.iter().filter_map(|ip| app.devices.get(ip)).map(|d| {
+    let selected = app.table.selected();
+    let rows = app.view.iter().enumerate().filter_map(|(i, ip)| app.devices.get(ip).map(|d| (i, d))).map(|(i, d)| {
         let stale = d.last_seen.elapsed() > stale_after;
         let mut cells = vec![Cell::from(d.ip.to_string())];
         if show_type {
@@ -200,16 +203,23 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
             cells.push(Cell::from(sources_line(d)));
         }
         cells.push(Cell::from(Line::from(ago(d.last_seen.elapsed())).right_aligned()));
-        let row = Row::new(cells);
-        if stale { row.style(muted()) } else { row }
+        let mut row_style = if stale { muted() } else { Style::new() };
+        // The selected row is drawn in reverse video, which reads in light and
+        // dark terminal themes alike. It's set on the row, not as the table's
+        // highlight style, so the marker below can switch it back off for
+        // its own cell.
+        if selected == Some(i) {
+            row_style = row_style.add_modifier(Modifier::REVERSED);
+        }
+        Row::new(cells).style(row_style)
     });
 
     let table = Table::new(rows, widths)
         .header(Row::new(header).style(Style::new().fg(ACCENT).bold()).bottom_margin(0))
         .block(block)
         .column_spacing(2)
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).add_modifier(Modifier::BOLD))
-        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)));
+        .row_highlight_style(Style::new().add_modifier(Modifier::BOLD))
+        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT).not_reversed()));
 
     if app.view.is_empty() {
         f.render_widget(table, area);
@@ -383,8 +393,7 @@ fn draw_interfaces(f: &mut Frame, app: &App, cursor: usize) {
             ]))
         })
         .collect();
-    let list =
-        List::new(items).block(popup_block("Interface")).highlight_style(Style::new().bg(Color::Indexed(237)).bold());
+    let list = List::new(items).block(popup_block("Interface")).highlight_style(Style::new().reversed().bold());
     let mut state = ListState::default().with_selected(Some(cursor));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
