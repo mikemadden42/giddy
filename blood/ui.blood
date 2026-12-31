@@ -5,7 +5,6 @@ namespace giddy
 priv fn accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(6) }
 priv fn muted() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(8) }
 priv fn ansi(i: u8) -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(i) }
-priv fn highlight() -> ui.tokens.PackedColor { ui.tokens.PackedColor.indexed(237) }
 
 /// A request for the scanner supervisor: scan `iface` as generation `gen`.
 pub struct Start {
@@ -48,6 +47,10 @@ priv fn ticker(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, stop: std.sy
 pub fn run_tui(mut app: App) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SysFfi, std.tasks.Tasks, terminal.TermWakeSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let config = tui.RunConfig { title: "giddy" }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // Follow the terminal's own background: when it reports one (OSC 11),
+    // switch to the light or dark theme that suits it instead of always
+    // painting the dark theme. Terminals that don't answer keep Theme.Dark.
+    rt.set_ground_follow(true)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let waker = wake.waker()
@@ -168,7 +171,9 @@ priv fn draw_header(a: App, mut v: tui.View<Msg>) {
     let count = a.devices.len()
     v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
         v.rich(width: .Fill) { mut v =>
-            v.span(" giddy ", tui.Style { background: accent(), foreground: ansi(0), bold: true })
+            // Reverse video: the badge is the accent colour with the terminal's own
+            // background as its text, so it reads in light and dark themes alike.
+            v.span(" giddy ", tui.Style { foreground: accent(), reverse: true, bold: true })
             v.span(" v$GIDDY_VERSION  ", tui.Style { foreground: muted() })
             v.span(iface.name, tui.Style { foreground: accent(), bold: true })
             v.span(" ${iface.cidr()}")
@@ -202,25 +207,38 @@ priv fn draw_footer(a: App, mut v: tui.View<Msg>) {
             }
         }
         if a.toast is .Some(msg) {
-            v.text(" $msg ", background: ansi(3), foreground: ansi(0))
+            v.text(" $msg ", foreground: ansi(3), reverse: true)
         }
     }
 }
 
 priv struct Col {
     title: str
-    width: tui.Sizing
+    width: u16
     right: bool
 }
 
+/// The table's columns for a table `width` cells wide. Name and Manufacturer
+/// share the space left over 3:2. Their widths are worked out here, not left
+/// to the layout, so a selected row can be padded to exactly fill each cell:
+/// reverse video only covers cells that hold text.
 priv fn columns(width: u16) -> Vec<Col> {
-    let cols: Vec<Col> = [Col { title: "IP", width: .fixed(15), right: false }]
-    if width >= 95 { cols.push(Col { title: "Type", width: .fixed(10), right: false }) }
-    cols.push(Col { title: "Name", width: .fill_weight(3), right: false })
-    cols.push(Col { title: "MAC", width: .fixed(17), right: false })
-    if width >= 80 { cols.push(Col { title: "Manufacturer", width: .fill_weight(2), right: false }) }
-    if width >= 110 { cols.push(Col { title: "Via", width: .fixed(6), right: false }) }
-    cols.push(Col { title: "Seen", width: .fixed(5), right: true })
+    let has_type = width >= 95
+    let has_vendor = width >= 80
+    let has_via = width >= 110
+    // Border and padding (4), the selection marker (1), then each column
+    // with the 2-cell gap before it: IP, Name, MAC, Seen, and the optional ones.
+    let used: u64 = 5 + 17 + 2 + 19 + 7 + (if has_type { 12u64 } else { 0u64 }) + (if has_vendor { 2u64 } else { 0u64 }) + (if has_via { 8u64 } else { 0u64 })
+    let free: u64 = if width.to_u64() > used { width.to_u64() - used } else { 0 }
+    let vendor_w: u64 = if has_vendor { free * 2 / 5 } else { 0 }
+    let name_w = free - vendor_w
+    let cols: Vec<Col> = [Col { title: "IP", width: 15, right: false }]
+    if has_type { cols.push(Col { title: "Type", width: 10, right: false }) }
+    cols.push(Col { title: "Name", width: name_w.to_u16(), right: false })
+    cols.push(Col { title: "MAC", width: 17, right: false })
+    if has_vendor { cols.push(Col { title: "Manufacturer", width: vendor_w.to_u16(), right: false }) }
+    if has_via { cols.push(Col { title: "Via", width: 6, right: false }) }
+    cols.push(Col { title: "Seen", width: 5, right: true })
     cols
 }
 
@@ -264,13 +282,22 @@ priv fn source_pieces(d: Device) -> Vec<Piece> {
     out
 }
 
-priv fn cell(mut v: tui.View<Msg>, col: Col, pieces: Vec<Piece>, dim: bool) {
+/// One table cell. A `selected` cell is drawn in reverse video and padded
+/// with reversed spaces to its full width, so the highlight is one solid bar
+/// in light and dark terminal themes alike.
+priv fn cell(mut v: tui.View<Msg>, col: Col, pieces: Vec<Piece>, dim: bool, selected: bool) {
     let align: ui.tokens.TextAlign = if col.right { .End } else { .Start }
-    v.rich(width: col.width, height: .fixed(1), align: align) { mut v =>
+    let w = col.width.to_u64()
+    let used: u64 = 0
+    for i in 0..pieces.len() { used += pieces[i].text.char_count() }
+    let pad = if selected && used < w { " ".repeat(w - used) } else { "" }
+    v.rich(width: .fixed(col.width), height: .fixed(1), align: align) { mut v =>
+        if col.right && !pad.is_empty() { v.span(pad, tui.Style { reverse: true }) }
         for p in pieces {
             let fg = if dim { muted() } else { p.color }
-            v.span(p.text, tui.Style { foreground: fg, italic: p.italic })
+            v.span(p.text, tui.Style { foreground: fg, italic: p.italic, reverse: selected })
         }
+        if !col.right && !pad.is_empty() { v.span(pad, tui.Style { reverse: true }) }
     }
 }
 
@@ -301,7 +328,7 @@ priv fn draw_table(mut a: App, mut v: tui.View<Msg>, height: u16) {
         }
         v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
             v.text(" ", width: .fixed(1))
-            for c in cols { cell(mut v, c, [piece(c.title, accent())], false) }
+            for c in cols { cell(mut v, c, [piece(c.title, accent())], false, false) }
         }
         if a.view.is_empty() {
             let msg = if !a.filter.is_empty() {
@@ -320,10 +347,12 @@ priv fn draw_table(mut a: App, mut v: tui.View<Msg>, height: u16) {
             let .Some(d) = a.devices.lookup(a.view[i]) else { continue }
             let stale = a.now_ms > d.last_seen && a.now_ms - d.last_seen > stale_after
             let selected = a.selected == .Some(i)
-            let bg = if selected { highlight() } else { ui.tokens.PackedColor.default() }
-            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2, background: bg }) { mut v =>
-                v.text(if selected { "▌" } else { " " }, width: .fixed(1), foreground: accent(), background: bg)
+            // The 2-cell gaps are drawn as text rather than left to the row's
+            // gap, so they can be reversed along with the cells.
+            v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                v.text(if selected { "▌" } else { " " }, width: .fixed(1), foreground: accent())
                 for c in cols {
+                    v.text("  ", width: .fixed(2), reverse: selected)
                     let pieces: Vec<Piece> = match c.title {
                         "IP" => [plain(ip_text(d.ip))],
                         "Type" => [piece(if classify(d) is .Some(k) { k.label() } else { "" }, ansi(4))],
@@ -333,7 +362,7 @@ priv fn draw_table(mut a: App, mut v: tui.View<Msg>, height: u16) {
                         "Via" => source_pieces(d),
                         _ => [plain(ago(if a.now_ms > d.last_seen { a.now_ms - d.last_seen } else { 0 }))],
                     }
-                    cell(mut v, c, pieces, stale)
+                    cell(mut v, c, pieces, stale, selected)
                 }
             }
         }
@@ -434,11 +463,13 @@ priv fn draw_interfaces(a: App, mut v: tui.View<Msg>, cursor: u64) {
     v.overlay("ifaces", popup("Interface", 56, (a.ifaces.len() + 3).to_u16())) { mut v =>
         v.text("Interface", bold: true)
         for i in 0..a.ifaces.len() {
-            let bg = if i == cursor { highlight() } else { ui.tokens.PackedColor.default() }
-            v.rich(width: .Fill, background: bg) { mut v =>
-                v.span(if i == a.iface { "● " } else { "  " }, tui.Style { foreground: accent(), background: bg })
-                v.span(pad_to(a.ifaces[i].name, 18), tui.Style { bold: true, background: bg })
-                v.span(a.ifaces[i].cidr(), tui.Style { background: bg })
+            // Reverse video for the cursor line, padded to the popup's inner
+            // width (56 less border and padding) so the bar is solid.
+            let sel = i == cursor
+            v.rich(width: .Fill) { mut v =>
+                v.span(if i == a.iface { "● " } else { "  " }, tui.Style { foreground: accent(), reverse: sel })
+                v.span(pad_to(a.ifaces[i].name, 18), tui.Style { bold: true, reverse: sel })
+                v.span(if sel { pad_to(a.ifaces[i].cidr(), 32) } else { a.ifaces[i].cidr() }, tui.Style { reverse: sel })
             }
         }
     }
