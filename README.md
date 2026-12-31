@@ -82,6 +82,19 @@ The **Via** column shows which methods saw each device: **A**RP, **M**DNS, **U**
 - The sweep sends at most `--rate` packets per second (default 500; a /24 takes a few seconds). If the kernel's neighbor table fills up (on Linux, counted in `/proc/net/stat/arp_cache`) or the OS reports it's out of buffer space, giddy halves the rate, down to 10 per second.
 - The manufacturer database is embedded in the binary. Run `scripts/update-oui.sh` to refresh `data/oui.tsv.gz` from Wireshark's `manuf` file.
 
+## Blood port (experimental)
+
+[`blood/`](blood/) holds a port of giddy to [Blood](https://github.com/anomalyco/blood), a young language that is still at 0.0.x. It has the same discovery methods, flags, keys and `--once` / `--format` output as the Rust version. On the same network, `--format json` from the two matches apart from the timestamp. The Rust version remains the main one. Use the port if you want to try Blood. Expect it to break when the Blood toolchain changes.
+
+How it differs from the Rust version:
+
+- It supports only macOS and Linux.
+- It needs the Blood toolchain version that `blood/package.lock` was resolved with (currently 0.0.28). A newer toolchain refuses to build until you run `blood pkg update`.
+- The manufacturer database isn't embedded in the binary. `make` copies `oui.tsv.gz` next to it.
+- The interface follows your terminal's light or dark background.
+
+See [`blood/README.md`](blood/README.md) to build it and for the details.
+
 ## Acknowledgements
 
 giddy was inspired by [whosthere](https://github.com/ramonvermeulen/whosthere) by Ramon Vermeulen, a LAN discovery tool with an interactive TUI written in Go. Its approach of combining mDNS, SSDP and an ARP-cache sweep without elevated privileges, and its device-list interface, shaped this project. giddy is an independent Rust implementation and shares no code with it. If you prefer Go, check out whosthere.

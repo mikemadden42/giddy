@@ -15,7 +15,9 @@ make test     # unit tests, including headless renders of the TUI
 ./build/giddy --once --format json
 ```
 
-Requires Blood 0.0.27 or later. Supported on macOS and Linux.
+Requires Blood 0.0.28, the version `package.lock` was resolved with. A newer
+toolchain refuses to build until you run `blood pkg update`. Supported on macOS
+and Linux. Experimental: the Rust version in the repository root is the main one.
 
 ## Differences from the Rust build
 
