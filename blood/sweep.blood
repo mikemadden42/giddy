@@ -60,6 +60,7 @@ priv fn first_visit(state: SweepState, ip: u32, port: u16) -> bool {
 /// Spaces probe packets (UDP datagrams and TCP connection attempts) to at
 /// most `rate` per second, without bursting to catch up after a pause.
 /// Halves the rate when the OS signals back-pressure.
+@derive(Copy)
 pub struct PacerState {
     pub next_ns: u64
     pub gap_ns: u64
@@ -265,7 +266,7 @@ priv fn probe_tcp(src: u32, ip: u32, ch: std.sync.Channel<Msg>, em: Emit, state:
 /// Read what a service says about itself on a freshly connected stream:
 /// the SSH version greeting, or an HTTP `GET /` for the `Server` header,
 /// login realm and page title.
-priv fn grab_banner(fd: std.os.Fd, src: u32, ip: u32, port: u16) -> Option<Banner> needs { std.os.Libc, std.sys.Clock } {
+priv fn grab_banner(fd: std.os.Fd, src: u32, ip: u32, port: u16) -> Option<Banner> needs { std.os.Libc } {
     let deadline = now_ms() + BANNER_TIMEOUT_MS
     if port == 22 {
         let raw = read_until(fd, 256, deadline, true)
@@ -297,7 +298,7 @@ priv fn grab_banner(fd: std.os.Fd, src: u32, ip: u32, port: u16) -> Option<Banne
     if info == HttpInfo.empty() { .None } else { .Some(.Http(info)) }
 }
 
-priv fn http_fetch(fd: std.os.Fd, ip: u32, path: str, deadline: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+priv fn http_fetch(fd: std.os.Fd, ip: u32, path: str, deadline: u64) -> Option<str> needs { std.os.Libc } {
     let req = "GET $path HTTP/1.0\r\nHost: ${ip_text(ip)}\r\nUser-Agent: giddy\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
     if !write_all(fd, std.bytes.of_str(req), deadline) { return .None }
     // Devices often never close the connection; keep whatever arrived.

@@ -145,14 +145,14 @@ pub fn device_json(d: Device) -> str {
     obj_opt(mut o, "mac", if d.mac is .Some(m) { .Some(m.text()) } else { .None })
     obj_bool(mut o, "randomized_mac", if d.mac is .Some(m) { m.is_local() } else { false })
     obj_opt(mut o, "name", d.display_name())
-    obj_opt(mut o, "alias", d.alias.clone())
+    obj_opt(mut o, "alias", d.alias)
     obj_opt(mut o, "type", if classify(d) is .Some(k) { .Some(k.label()) } else { .None })
     obj_opt(mut o, "manufacturer", d.manufacturer())
     obj_opt(mut o, "model", d.model())
-    obj_opt(mut o, "mdns_host", d.mdns_host.clone())
-    obj_opt(mut o, "dns_name", d.rdns.clone())
-    obj_opt(mut o, "netbios_name", d.netbios_name.clone())
-    obj_opt(mut o, "workgroup", d.workgroup.clone())
+    obj_opt(mut o, "mdns_host", d.mdns_host)
+    obj_opt(mut o, "dns_name", d.rdns)
+    obj_opt(mut o, "netbios_name", d.netbios_name)
+    obj_opt(mut o, "workgroup", d.workgroup)
     obj_bool(mut o, "gateway", d.is_gateway)
     obj_bool(mut o, "this_device", d.is_self)
     let ports: Vec<str> = []
@@ -170,11 +170,11 @@ pub fn device_json(d: Device) -> str {
     obj_raw(mut o, "services", json_list(services))
     if d.ssdp is .Some(info) {
         let u = obj_new()
-        obj_opt(mut u, "friendly_name", info.friendly_name.clone())
-        obj_opt(mut u, "manufacturer", info.manufacturer.clone())
-        obj_opt(mut u, "model", info.model.clone())
-        obj_opt(mut u, "server", info.server.clone())
-        obj_opt(mut u, "location", info.location.clone())
+        obj_opt(mut u, "friendly_name", info.friendly_name)
+        obj_opt(mut u, "manufacturer", info.manufacturer)
+        obj_opt(mut u, "model", info.model)
+        obj_opt(mut u, "server", info.server)
+        obj_opt(mut u, "location", info.location)
         obj_raw(mut u, "device_types", json_str_array(d.ssdp_types_sorted()))
         obj_raw(mut o, "upnp", obj_end(move u))
     } else {
@@ -182,19 +182,19 @@ pub fn device_json(d: Device) -> str {
     }
     if d.http is .Some(h) {
         let w = obj_new()
-        obj_opt(mut w, "server", h.server.clone())
-        obj_opt(mut w, "realm", h.realm.clone())
-        obj_opt(mut w, "title", h.title.clone())
+        obj_opt(mut w, "server", h.server)
+        obj_opt(mut w, "realm", h.realm)
+        obj_opt(mut w, "title", h.title)
         obj_raw(mut o, "web", obj_end(move w))
     } else {
         obj_raw(mut o, "web", "null")
     }
-    obj_opt(mut o, "ssh", d.ssh_banner.clone())
+    obj_opt(mut o, "ssh", d.ssh_banner)
     if d.ubnt is .Some(ub) {
         let w = obj_new()
-        obj_opt(mut w, "hostname", ub.hostname.clone())
-        obj_opt(mut w, "model", ub.model.clone())
-        obj_opt(mut w, "firmware", ub.firmware.clone())
+        obj_opt(mut w, "hostname", ub.hostname)
+        obj_opt(mut w, "model", ub.model)
+        obj_opt(mut w, "firmware", ub.firmware)
         obj_raw(mut o, "ubiquiti", obj_end(move w))
     } else {
         obj_raw(mut o, "ubiquiti", "null")

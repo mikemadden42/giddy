@@ -21,7 +21,7 @@ make install  # ~/.local/bin/giddy and ~/.local/share/giddy/oui.tsv.gz
 `make uninstall` removes both files. Copying `build/giddy` somewhere by hand
 leaves the registry behind, and manufacturers show as blank.
 
-Requires Blood 0.0.28, the version `package.lock` was resolved with. A newer
+Requires Blood 0.0.30, the version `package.lock` was resolved with. A newer
 toolchain refuses to build until you run `blood pkg update`. Supported on macOS
 and Linux. Experimental: the Rust version in the repository root is the main one.
 

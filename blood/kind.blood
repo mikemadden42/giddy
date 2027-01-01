@@ -155,9 +155,9 @@ priv fn name_hit(text: str, words: Set<str>, kws: Vec<str>) -> bool {
 priv fn from_names(d: Device) -> Option<Kind> {
     let text = ""
     push_lower(mut text, d.display_name())
-    push_lower(mut text, d.mdns_host.clone())
-    push_lower(mut text, d.netbios_name.clone())
-    push_lower(mut text, d.rdns.clone())
+    push_lower(mut text, d.mdns_host)
+    push_lower(mut text, d.netbios_name)
+    push_lower(mut text, d.rdns)
     push_lower(mut text, d.web_label())
     push_lower(mut text, d.model())
     if d.ssdp is .Some(s) { push_lower(mut text, s.friendly_name) }

@@ -52,6 +52,7 @@ pub enum Msg {
     Scan { gen: u64, ev: ScanEvent },
 }
 
+@derive(Copy)
 pub struct ScanConfig {
     pub interval_ms: u64
     pub sweep: bool
@@ -127,19 +128,19 @@ priv fn sweep_then_netbios(iface: Iface, cfg: ScanConfig, ch: std.sync.Channel<M
     finished(ch, em, .NetBios)
 }
 
-priv fn tracked_mdns(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } {
+priv fn tracked_mdns(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, SysFfi, terminal.TermWakeSys } {
     started(ch, em, .Mdns)
     mdns_query(iface, ch, em) catch { std.os.Errno { code } => report_error(ch, em, .Mdns, code) }
     finished(ch, em, .Mdns)
 }
 
-priv fn tracked_ssdp(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+priv fn tracked_ssdp(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.tasks.Tasks, terminal.TermWakeSys } {
     started(ch, em, .Ssdp)
     ssdp_search(iface, ch, em, state) catch { std.os.Errno { code } => report_error(ch, em, .Ssdp, code) }
     finished(ch, em, .Ssdp)
 }
 
-priv fn tracked_ubnt(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+priv fn tracked_ubnt(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, terminal.TermWakeSys } {
     started(ch, em, .Ubiquiti)
     ubnt_query(iface, ch, em) catch { std.os.Errno { code } => report_error(ch, em, .Ubiquiti, code) }
     finished(ch, em, .Ubiquiti)
@@ -218,7 +219,7 @@ pub fn parse_reverse(n: Name) -> Option<u32> {
 }
 
 /// One active discovery round (~7s).
-priv fn mdns_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
+priv fn mdns_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
     let fd = query_socket(iface.ip)?
     defer std.os.close_quiet(move fd)
     let asked: Set<str> = Set.new()
@@ -254,7 +255,7 @@ priv fn mdns_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { st
 }
 
 /// Listen for unsolicited announcements on the shared mDNS port.
-priv fn mdns_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, std.sys.Net, terminal.TermWakeSys } {
+priv fn mdns_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Net, terminal.TermWakeSys } {
     let fd = group_socket(iface.ip, MDNS_GROUP, MDNS_PORT) catch { _ => return }
     defer std.os.close_quiet(move fd)
     while !stopped() {
@@ -366,7 +367,7 @@ pub fn SsdpState.remember(mut s: SsdpState, location: str) {
     s.order.push(location.clone())
 }
 
-priv fn ssdp_search(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } fails { std.os.Errno } {
+priv fn ssdp_search(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: std.sync.Mutex<SsdpState>) needs { std.os.Libc, std.tasks.Tasks, terminal.TermWakeSys } fails { std.os.Errno } {
     let fd = query_socket(iface.ip)?
     defer std.os.close_quiet(move fd)
     for _ in 0..2u64 {
@@ -396,7 +397,7 @@ priv fn ssdp_search(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit, state: st
 
 /// Hear NOTIFY announcements on the shared SSDP port. Their descriptions
 /// get fetched on the next active search.
-priv fn ssdp_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, std.sys.Net, terminal.TermWakeSys } {
+priv fn ssdp_listen(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Net, terminal.TermWakeSys } {
     let fd = group_socket(iface.ip, SSDP_GROUP, SSDP_PORT) catch { _ => return }
     defer std.os.close_quiet(move fd)
     while !stopped() {
@@ -415,7 +416,7 @@ priv fn ssdp_handle(d: Datagram, iface: Iface, ch: std.sync.Channel<Msg>, em: Em
 /// Fetch a UPnP device description and pull out the interesting fields.
 /// Only literal addresses on the local subnet are contacted, so a device
 /// can't point us at arbitrary hosts.
-priv fn ssdp_describe(location: str, ip: u32, iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) -> bool needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+priv fn ssdp_describe(location: str, ip: u32, iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) -> bool needs { std.os.Libc, terminal.TermWakeSys } {
     let .Some(url) = parse_desc_url(location) else { return false }
     if !iface.contains(url.host) { return false }
     let deadline = now_ms() + 4000
@@ -431,7 +432,7 @@ priv fn ssdp_describe(location: str, ip: u32, iface: Iface, ch: std.sync.Channel
 
 // --- Ubiquiti and NetBIOS --------------------------------------------------
 
-priv fn ubnt_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Clock, terminal.TermWakeSys } fails { std.os.Errno } {
+priv fn ubnt_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, terminal.TermWakeSys } fails { std.os.Errno } {
     let fd = broadcast_socket(iface.ip)?
     defer std.os.close_quiet(move fd)
     // A second pass covers lost datagrams; it's UDP.
@@ -450,7 +451,7 @@ priv fn ubnt_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { st
 /// Query the hosts in the ARP cache (run after the sweep has filled it),
 /// then collect replies. Only resolved hosts are asked: datagrams to empty
 /// addresses would sit in the socket buffer awaiting ARP and stall sends.
-priv fn netbios_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
+priv fn netbios_query(iface: Iface, ch: std.sync.Channel<Msg>, em: Emit) needs { std.os.Libc, std.sys.Process, std.sys.Fs, SysFfi, terminal.TermWakeSys } fails { std.os.Errno } {
     let targets: Vec<u32> = []
     if read_neighbors(iface.name) is .Some(entries) {
         for e in entries { if iface.contains(e.ip) { targets.push(e.ip) } }

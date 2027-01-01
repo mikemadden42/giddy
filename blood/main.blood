@@ -163,7 +163,7 @@ priv fn run_once(mut app: App, format: Format) -> u8 needs { std.os.Libc, SysFfi
     eprint("scanning ${iface.name} (${iface.cidr()})…")
     app.begin_scan()
     let inbox = std.sync.Channel.new<Msg>(0)
-    let cfg = app.cfg.clone()
+    let cfg = app.cfg
     let em = Emit { gen: app.generation, waker: .None }
     scope {
             let scanner = fork { run_scan(iface, cfg, inbox, em) }

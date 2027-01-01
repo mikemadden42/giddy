@@ -89,7 +89,7 @@ The **Via** column shows which methods saw each device: **A**RP, **M**DNS, **U**
 How it differs from the Rust version:
 
 - It supports only macOS and Linux.
-- It needs the Blood toolchain version that `blood/package.lock` was resolved with (currently 0.0.28). A newer toolchain refuses to build until you run `blood pkg update`.
+- It needs the Blood toolchain version that `blood/package.lock` was resolved with (currently 0.0.30). A newer toolchain refuses to build until you run `blood pkg update`.
 - The manufacturer database isn't embedded in the binary. `make` copies `oui.tsv.gz` next to it.
 - The interface follows your terminal's light or dark background.
 
