@@ -332,9 +332,9 @@ priv fn trimmed_some(v: Option<str>) -> Option<str> {
 
 pub fn Device.apply_ssdp_description(mut d: Device, desc: SsdpDescription) {
     let info = d.ssdp.clone() ?? SsdpInfo.empty()
-    if trimmed_some(desc.friendly_name.clone()) is .Some(v) { info.friendly_name = .Some(v) }
-    if trimmed_some(desc.manufacturer.clone()) is .Some(v) { info.manufacturer = .Some(v) }
-    if trimmed_some(desc.model.clone()) is .Some(v) { info.model = .Some(v) }
+    if trimmed_some(desc.friendly_name) is .Some(v) { info.friendly_name = .Some(v) }
+    if trimmed_some(desc.manufacturer) is .Some(v) { info.manufacturer = .Some(v) }
+    if trimmed_some(desc.model) is .Some(v) { info.model = .Some(v) }
     d.ssdp = .Some(info)
 }
 
@@ -414,15 +414,11 @@ pub fn looks_opaque(name: str) -> bool {
 priv fn contains_uuid(s: str) -> bool {
     if s.len() < 23 { return false }
     for start in 0..(s.len() - 22) {
-        let ok = true
-        for i in 0..23u64 {
+        let ok = for i in 0..23u64 {
             let b = s.byte(start + i)
             let good = if i == 8 || i == 13 || i == 18 { b == '-' } else { std.text.is_ascii_hexdigit(b) }
-            if !good {
-                ok = false
-                break
-            }
-        }
+            if !good { break false }
+        } else { true }
         if ok { return true }
     }
     false

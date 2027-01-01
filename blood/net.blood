@@ -116,7 +116,7 @@ pub fn send_quiet(fd: std.os.Fd, ip: u32, port: u16, bytes: [u8]) needs { std.os
 
 /// Collect the datagrams that arrive within `window_ms`, waking at least
 /// every 200 ms to see whether the scan has been stopped.
-pub fn recv_window(fd: std.os.Fd, window_ms: u64) -> Vec<Datagram> needs { std.os.Libc, std.sys.Clock } {
+pub fn recv_window(fd: std.os.Fd, window_ms: u64) -> Vec<Datagram> needs { std.os.Libc } {
     let out: Vec<Datagram> = []
     let deadline = now_ms() + window_ms
     let raw = std.os.Fd.borrow(fd).raw_fd()
@@ -173,7 +173,7 @@ pub fn connect_from(src: u32, dst: u32, port: u16, timeout_ms: u64) -> std.os.Fd
 }
 
 /// Read from a non-blocking stream until EOF, `max` bytes or `deadline_ms`.
-pub fn read_until(fd: std.os.Fd, max: u64, deadline_ms: u64, stop_at_newline: bool) -> Vec<u8> needs { std.os.Libc, std.sys.Clock } {
+pub fn read_until(fd: std.os.Fd, max: u64, deadline_ms: u64, stop_at_newline: bool) -> Vec<u8> needs { std.os.Libc } {
     let out: Vec<u8> = []
     let raw = std.os.Fd.borrow(fd).raw_fd()
     let chunk: Vec<u8> = Vec.filled(4096, 0)
@@ -198,7 +198,7 @@ pub fn read_until(fd: std.os.Fd, max: u64, deadline_ms: u64, stop_at_newline: bo
 }
 
 /// Write all of `bytes`, waiting for room until `deadline_ms`.
-pub fn write_all(fd: std.os.Fd, bytes: [u8], deadline_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+pub fn write_all(fd: std.os.Fd, bytes: [u8], deadline_ms: u64) -> bool needs { std.os.Libc } {
     let raw = std.os.Fd.borrow(fd).raw_fd()
     let at: u64 = 0
     while at < bytes.len() {

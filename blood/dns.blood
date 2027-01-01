@@ -98,6 +98,7 @@ pub fn build_query(questions: Vec<Question>, unicast: bool) -> std.bytes.Bytes {
     buf
 }
 
+@derive(Copy)
 priv struct Reader {
     pos: u64
 }

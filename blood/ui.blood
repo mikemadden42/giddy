@@ -13,7 +13,7 @@ pub struct Start {
     pub cfg: ScanConfig
 }
 
-priv fn start_of(a: App) -> Start { Start { gen: a.generation, iface: a.current_iface(), cfg: a.cfg.clone() } }
+priv fn start_of(a: App) -> Start { Start { gen: a.generation, iface: a.current_iface(), cfg: a.cfg } }
 
 /// Runs one scanner at a time: each `Start` cancels the current scan and
 /// begins the next. Ends, cancelling the last scan, when `cmds` closes.
